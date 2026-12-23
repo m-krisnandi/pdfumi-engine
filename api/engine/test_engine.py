@@ -1,0 +1,903 @@
+"""
+Unit tests for the Smallpdf-grade native engine scripts:
+- compress_pdf.py
+- pdf_to_docx.py
+- pdf_to_xlsx.py
+- image_ops.py
+- pdf_to_images.py
+- ocr_pdf.py
+"""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from decimal import Decimal
+
+# Ensure current engine directory is on sys.path
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+
+import fitz  # PyMuPDF
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+import docx
+import openpyxl
+import zipfile
+
+import compress_pdf
+import fixed_page
+import formulas
+import pdf_to_docx
+import pdf_to_xlsx
+import image_ops
+import pdf_to_images
+import ocr_pdf
+import scan_content
+from user_error import UserError
+
+class TestNativeEngine(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _create_sample_pdf(self, path, text="Sample text for testing"):
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text(fitz.Point(72, 72), text, fontsize=12)
+        doc.save(path)
+        doc.close()
+
+    def test_compress_pdf_basic_and_strong(self):
+        src_pdf = os.path.join(self.temp_dir.name, "source.pdf")
+        self._create_sample_pdf(src_pdf, "High quality vector & text stream for compression testing")
+
+        out_basic = os.path.join(self.temp_dir.name, "compressed_basic.pdf")
+        compress_pdf.compress_pdf(src_pdf, out_basic, level="basic")
+        self.assertTrue(os.path.exists(out_basic))
+        self.assertGreater(os.path.getsize(out_basic), 0)
+
+        out_strong = os.path.join(self.temp_dir.name, "compressed_strong.pdf")
+        compress_pdf.compress_pdf(src_pdf, out_strong, level="strong")
+        self.assertTrue(os.path.exists(out_strong))
+        self.assertGreater(os.path.getsize(out_strong), 0)
+
+    def test_compress_pdf_keeps_page_orientation(self):
+        for upright in (True, False):
+            src_pdf = os.path.join(self.temp_dir.name, "rotated.pdf")
+            self._create_rotated_pdf(src_pdf, upright)
+            # Without something to compress, the original file is returned as is
+            with fitz.open(src_pdf) as doc:
+                noise = Image.effect_noise((600, 600), 80).convert("RGB")
+                pixmap = fitz.Pixmap(fitz.csRGB, 600, 600, noise.tobytes(), False)
+                doc[0].insert_image(fitz.Rect(50, 300, 250, 500), pixmap=pixmap)
+                doc.saveIncr()
+            for level in ("basic", "strong"):
+                with self.subTest(upright=upright, level=level):
+                    out_pdf = os.path.join(self.temp_dir.name, f"rotated_{level}.pdf")
+                    compress_pdf.compress_pdf(src_pdf, out_pdf, level=level)
+                    self.assertLess(os.path.getsize(out_pdf), os.path.getsize(src_pdf))
+                    with fitz.open(src_pdf) as before, fitz.open(out_pdf) as after:
+                        for a, b in zip(before, after):
+                            self.assertEqual([round(v) for v in a.rect], [round(v) for v in b.rect])
+                            found_a = a.search_for("Heading")[0] * a.rotation_matrix
+                            found_b = b.search_for("Heading")[0] * b.rotation_matrix
+                            self.assertLess(abs(found_a.x0 - found_b.x0) + abs(found_a.y0 - found_b.y0), 6)
+
+    def test_compress_pdf_keeps_form_fields(self):
+        src_pdf = os.path.join(self.temp_dir.name, "form.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            noise = Image.effect_noise((1500, 1500), 80).convert("RGB")
+            page.insert_image((50, 300, 250, 500), pixmap=fitz.Pixmap(fitz.csRGB, 1500, 1500, noise.tobytes(), False))
+            widget = fitz.Widget()
+            widget.field_name, widget.field_value = "nama", "Siti"
+            widget.field_type, widget.rect = fitz.PDF_WIDGET_TYPE_TEXT, fitz.Rect(50, 50, 250, 80)
+            page.add_widget(widget)
+            doc.save(src_pdf)
+        for level in ("basic", "strong"):
+            out_pdf = os.path.join(self.temp_dir.name, "form_small.pdf")
+            compress_pdf.compress_pdf(src_pdf, out_pdf, level=level)
+            self.assertLess(os.path.getsize(out_pdf), os.path.getsize(src_pdf) / 2)
+            with fitz.open(out_pdf) as doc:
+                self.assertEqual([(w.field_name, w.field_value) for w in doc[0].widgets()], [("nama", "Siti")])
+
+    def test_pdf_to_docx_layout_reconstruction(self):
+        src_pdf = os.path.join(self.temp_dir.name, "layout.pdf")
+        self._create_sample_pdf(src_pdf, "Reconstructed paragraph in DOCX")
+
+        out_docx = os.path.join(self.temp_dir.name, "output.docx")
+        pdf_to_docx.convert_pdf_to_docx(src_pdf, out_docx)
+        self.assertTrue(os.path.exists(out_docx))
+
+        doc = docx.Document(out_docx)
+        all_text = " ".join([p.text for p in doc.paragraphs] + [c.text for t in doc.tables for r in t.rows for c in r.cells])
+        self.assertIn("Reconstructed paragraph", all_text)
+
+    def _create_rotated_pdf(self, path, upright):
+        """One page per rotation, with text that is shown upright or turned along with the page."""
+        doc = fitz.open()
+        for rotation in (0, 90, 180, 270):
+            page = doc.new_page(width=400, height=600)
+            page.set_rotation(rotation)
+            if upright:
+                page.insert_text(fitz.Point(50, 60) * page.derotation_matrix, f"Heading {rotation}", rotate=rotation)
+                page.draw_rect(fitz.Rect(50, 100, 200, 140) * page.derotation_matrix, fill=(1, 0.8, 0.2))
+            else:
+                page.insert_text(fitz.Point(50, 60), f"Heading {rotation}")
+                page.draw_rect(fitz.Rect(50, 100, 200, 140), fill=(1, 0.8, 0.2))
+        doc.save(path)
+        doc.close()
+
+    def test_pdf_to_docx_keeps_content_of_rotated_pages(self):
+        for upright in (True, False):
+            with self.subTest(upright=upright):
+                src_pdf = os.path.join(self.temp_dir.name, "rotated.pdf")
+                self._create_rotated_pdf(src_pdf, upright)
+                out_docx = os.path.join(self.temp_dir.name, "rotated.docx")
+                pdf_to_docx.convert_pdf_to_docx(src_pdf, out_docx)
+
+                doc = docx.Document(out_docx)
+                text = " ".join(t.text or "" for t in doc.element.body.iter(docx.oxml.ns.qn("w:t")))
+                for rotation in (0, 90, 180, 270):
+                    self.assertIn(f"Heading {rotation}", text)
+                fills = [s.get(docx.oxml.ns.qn("w:fill")) for s in doc.element.body.iter(docx.oxml.ns.qn("w:shd"))]
+                self.assertEqual(len(fills), 2, fills)
+                # The pages that lie down are laid out like slides, with the box in the picture of the page
+                pictures = {rel.target_part.partname: rel.target_part.blob for rel in doc.part.rels.values() if "image" in rel.reltype}
+                yellow = [
+                    (np.abs(np.asarray(Image.open(io.BytesIO(blob)).convert("RGB"), int) - (255, 204, 51)).max(axis=2) < 12).mean()
+                    for blob in pictures.values()
+                ]
+                self.assertTrue(yellow and all(share > 0.02 for share in yellow), yellow)
+
+    def test_pdf_to_docx_keeps_spaces_that_only_exist_as_gaps(self):
+        doc = fitz.open()
+        page = doc.new_page()
+        font = fitz.Font("helv")
+        writer = fitz.TextWriter(page.rect)
+        x = 72
+        for word in "Laporan ini merangkum kegiatan selama satu tahun".split():
+            _, end = writer.append((x, 100), word, font=font, fontsize=11)
+            x = end.x + 5
+        writer.write_text(page)
+        text = self.convert_to_docx(doc)[0]
+        self.assertIn("Laporan ini merangkum kegiatan selama satu tahun", text)
+
+    def test_pdf_to_docx_keeps_pictures_drawn_as_patterns(self):
+        picture = Image.new("RGB", (60, 40), (200, 30, 30))
+        data = io.BytesIO()
+        picture.save(data, "PNG")
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 60), "Laporan dengan foto")
+        page.insert_image(fitz.Rect(72, 100, 192, 180), stream=data.getvalue())
+        xref = page.get_images()[0][0]
+        pattern = doc.get_new_xref()
+        doc.update_object(pattern, "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 120 80]"
+                          f"/XStep 120/YStep 80/Matrix[1 0 0 1 72 662]/Resources<</XObject<</I {xref} 0 R>>>>>>")
+        doc.update_stream(pattern, b"q 120 0 0 80 0 0 cm /I Do Q")
+        page.clean_contents()
+        doc.xref_set_key(page.xref, "Resources/XObject", "null")
+        doc.xref_set_key(page.xref, "Resources/Pattern", f"<</P1 {pattern} 0 R>>")
+        doc.update_stream(page.get_contents()[0], b"/Pattern cs /P1 scn 72 662 120 80 re f")
+        page = doc.reload_page(page)
+        page.insert_text((72, 60), "Laporan dengan foto")
+        self.assertEqual(page.get_images(), [])
+        self.assertEqual(self.convert_to_docx(doc)[1], 1)
+
+    def test_pdf_to_docx_keeps_light_text_readable(self):
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.draw_rect(fitz.Rect(40, 40, 200, 500), color=None, fill=(0, 0.2, 0.4))
+        page.insert_text((55, 200), "Kontak", color=(1, 1, 1))
+        page.insert_text((300, 200), "Pengalaman")
+        fills = pdf_to_docx.light_texts(pdf)
+        self.assertEqual(fills, {"Kontak": "003366"})
+
+        document = docx.Document()
+        for text, color in (("Kontak", (255, 255, 255)), ("Pengalaman", (0, 0, 0))):
+            document.add_paragraph().add_run(text).font.color.rgb = docx.shared.RGBColor(*color)
+        pdf_to_docx.shade_light_texts(document, fills)
+        shades = [[s.get(docx.oxml.ns.qn("w:fill")) for s in p._p.iter(docx.oxml.ns.qn("w:shd"))] for p in document.paragraphs]
+        self.assertEqual(shades, [["003366"], []])
+
+    def test_pdf_to_docx_table_rows_can_grow(self):
+        doc = fitz.open()
+        page = doc.new_page()
+        for i in range(5):
+            page.draw_line((72, 100 + 30 * i), (400, 100 + 30 * i))
+            page.draw_line((72 + 82 * i, 100), (72 + 82 * i, 220))
+            for j in range(4):
+                if i < 4:
+                    page.insert_text((76 + 82 * j, 118 + 30 * i), f"Isi {i}{j}")
+        path = os.path.join(self.temp_dir.name, "tabel.docx")
+        self.convert_to_docx(doc, path)
+        rules = [h.get(docx.oxml.ns.qn("w:hRule")) for h in docx.Document(path).element.body.iter(docx.oxml.ns.qn("w:trHeight"))]
+        self.assertTrue(rules)
+        self.assertNotIn("exact", rules)
+
+    def test_pdf_to_docx_never_leaves_a_page_out(self):
+        import long_docx
+        doc = fitz.open()
+        for number in range(1, 4):
+            doc.new_page().insert_text((72, 72), f"Halaman {number}")
+        original = long_docx.write_page
+
+        def broken(converter, number, document, settings):
+            if number == 1:
+                document.add_paragraph("setengah jadi")
+                raise ValueError("tidak bisa dibaca")
+            original(converter, number, document, settings)
+
+        with unittest.mock.patch.object(long_docx, "write_page", broken):
+            text, pictures = self.convert_to_docx(doc)
+        self.assertIn("Halaman 1", text)
+        self.assertNotIn("setengah jadi", text)
+        self.assertIn("Halaman 3", text)
+        self.assertEqual(1, pictures)
+
+    def test_compress_long_pdf_keeps_every_page(self):
+        doc = fitz.open()
+        for number in range(1, 1102):
+            doc.new_page(width=100 + number)
+        source, target = os.path.join(self.temp_dir.name, "long.pdf"), os.path.join(self.temp_dir.name, "small.pdf")
+        doc.save(source)
+        compress_pdf.compress_pdf(source, target)
+        with fitz.open(target) as result:
+            self.assertEqual([100 + n for n in range(1, 1102)], [round(p.rect.width) for p in result])
+
+    def convert_to_docx(self, doc, path=None):
+        source = os.path.join(self.temp_dir.name, "sumber.pdf")
+        path = path or os.path.join(self.temp_dir.name, "hasil.docx")
+        doc.save(source)
+        doc.close()
+        pdf_to_docx.convert_pdf_to_docx(source, path)
+        text = "\n".join(p.text for p in docx.Document(path).paragraphs)
+        with zipfile.ZipFile(path) as archive:
+            return text, sum(name.startswith("word/media/") for name in archive.namelist())
+
+    def convert_to_document(self, doc):
+        path = os.path.join(self.temp_dir.name, "hasil.docx")
+        self.convert_to_docx(doc, path)
+        return docx.Document(path)
+
+    @staticmethod
+    def boxes(document):
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        return [
+            ["".join(text.text or "" for text in line.iter(w + "t")) for line in box.iter(w + "p")]
+            for box in document.element.body.iter(w + "txbxContent")
+        ]
+
+    def test_pdf_to_docx_slides_keep_their_place(self):
+        doc = fitz.open()
+        for number in range(3):
+            page = doc.new_page(width=960, height=540)
+            page.draw_circle((700, 270), 120, color=None, fill=(0.2, 0.4, 0.8))
+            page.insert_text((60, 80), f"Slide {number + 1}", fontsize=36)
+            page.insert_text((60, 160), "Open two shops", fontsize=20)
+            page.insert_text((60, 186), "Train the staff of both", fontsize=20)
+            page.insert_text((400, 500), "Sideways", fontsize=14, rotate=90)
+        document = self.convert_to_document(doc)
+        self.assertEqual([(round(s.page_width.pt), round(s.page_height.pt)) for s in document.sections], [(960, 540)] * 3)
+        self.assertEqual(self.boxes(document)[:3], [["Slide 1"], ["Open two shops", "Train the staff of both"], ["Sideways"]])
+        pictures = [rel for rel in document.part.rels.values() if "image" in rel.reltype]
+        self.assertTrue(pictures)
+        # The picture of the page has the shape, and not the text a second time
+        picture = np.asarray(Image.open(io.BytesIO(pictures[0].target_part.blob)).convert("L"))
+        self.assertLess(picture[picture.shape[0] // 2, picture.shape[1] * 700 // 960], 150)
+        self.assertGreater(picture[:, :picture.shape[1] // 2].min(), 240)
+
+    def test_pdf_to_docx_leaves_out_text_under_a_photo(self):
+        doc = fitz.open()
+        page = doc.new_page(width=960, height=540)
+        page.insert_text((200, 200), "Hidden words", fontsize=20)
+        page.draw_rect((150, 150, 500, 300), color=None, fill=(0.8, 0.3, 0.1))
+        page.insert_text((60, 60), "Seen", fontsize=20)
+        self.assertEqual(self.boxes(self.convert_to_document(doc)), [["Seen"]])
+
+    def test_pdf_to_docx_cv_with_a_coloured_side(self):
+        doc = fitz.open()
+        page = doc.new_page()
+        page.draw_rect((0, 0, 190, 842), color=None, fill=(0.1, 0.2, 0.4))
+        for row in range(5):
+            page.insert_text((20, 100 + row * 150), f"Side {row}", fontsize=12, color=(1, 1, 1))
+            page.insert_text((220, 90 + row * 150), f"Main {row}", fontsize=12)
+        texts = [line for box in self.boxes(self.convert_to_document(doc)) for line in box]
+        self.assertEqual(texts, [f"Side {row}" for row in range(5)] + [f"Main {row}" for row in range(5)])
+
+    def test_pdf_to_docx_two_columns_share_a_section(self):
+        doc = fitz.open()
+        page = doc.new_page()
+        words = "The new shop opened early and people came from every part of town. " * 12
+        page.insert_textbox((50, 60, 280, 700), words, fontsize=11)
+        page.insert_textbox((315, 60, 545, 700), words, fontsize=11)
+        document = self.convert_to_document(doc)
+        self.assertEqual(self.boxes(document), [])
+        xml = document.element.xml
+        self.assertNotIn('w:val="nextColumn"', xml)
+        self.assertIn('w:type="column"', xml)
+
+    def test_pdf_to_docx_font_names(self):
+        self.assertEqual(fixed_page.family("AAAAAB+MeiryoUI-Bold"), "Meiryo UI")
+        self.assertEqual(fixed_page.family("AAAAAB+MS-PGothic"), "MS PGothic")
+        self.assertEqual(fixed_page.family("MS-Mincho"), "MS Mincho")
+        self.assertEqual(pdf_to_docx.Fonts._normalized_font_name("AAAAAC+MS-PGothic"), "MSPGothic")
+        self.assertEqual(pdf_to_docx.Fonts._normalized_font_name("AAAAAC+Calibri-Bold"), "Calibri")
+        self.assertEqual(fixed_page.family("TimesNewRomanPSMT"), "Times New Roman")
+        self.assertEqual(fixed_page.family("Carlito"), "Calibri")
+        self.assertEqual(fixed_page.family("Type3 (11 0 R)", asian=True), "Yu Gothic")
+
+    def test_pdf_to_docx_keeps_the_text_of_links(self):
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 100), "Visit example.com for more about the shop", fontsize=12)
+        page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(100, 88, 165, 104), "uri": "https://example.com"})
+        document = self.convert_to_document(doc)
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        self.assertTrue(all(link.getparent().tag == w + "p" for link in document.element.body.iter(w + "hyperlink")))
+        self.assertIn("example.com", "".join(t.text or "" for t in document.element.body.iter(w + "t")))
+
+    def test_pdf_to_xlsx_table_extraction(self):
+        src_pdf = os.path.join(self.temp_dir.name, "table.pdf")
+        self._create_sample_pdf(src_pdf, "Revenue\t1000\nCost\t400")
+
+        out_xlsx = os.path.join(self.temp_dir.name, "output.xlsx")
+        pdf_to_xlsx.convert_pdf_to_xlsx(src_pdf, out_xlsx)
+        self.assertTrue(os.path.exists(out_xlsx))
+
+        wb = openpyxl.load_workbook(out_xlsx)
+        self.assertGreaterEqual(len(wb.sheetnames), 1)
+
+    def _xlsx_rows(self, draw, rotation=0):
+        """Cells of the workbook made from one page that `draw` fills."""
+        src_pdf = os.path.join(self.temp_dir.name, "cells.pdf")
+        out_xlsx = os.path.join(self.temp_dir.name, "cells.xlsx")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            draw(page)
+            page.set_rotation(rotation)
+            doc.save(src_pdf)
+        pdf_to_xlsx.convert_pdf_to_xlsx(src_pdf, out_xlsx)
+        sheet = openpyxl.load_workbook(out_xlsx).worksheets[0]
+        return [[c for c in row] for row in sheet.iter_rows()]
+
+    def test_pdf_to_xlsx_writes_numbers(self):
+        def draw(page):
+            for y, (name, amount) in enumerate([("Barang", "Harga"), ("Meja", "Rp1.250.000"), ("Kursi", "Rp12.500")]):
+                page.insert_text((72, 100 + 20 * y), name)
+                page.insert_text((300, 100 + 20 * y), amount)
+
+        rows = self._xlsx_rows(draw)
+        self.assertEqual([row[1].value for row in rows], ["Harga", 1250000, 12500])
+        self.assertEqual(rows[1][1].number_format, '"Rp"#,##0')
+
+    def test_pdf_to_xlsx_keeps_columns_when_a_cell_is_empty(self):
+        def draw(page):
+            for y, row in enumerate([("Nama", "Kota", "Umur"), ("Siti", "", "31"), ("Budi", "Bogor", "28")]):
+                for x, text in zip((72, 220, 380), row):
+                    page.insert_text((x, 100 + 20 * y), text)
+
+        rows = self._xlsx_rows(draw)
+        self.assertEqual([cell.value for cell in rows[1]], ["Siti", None, 31])
+
+    def _shaded_table(self, page):
+        """A table as Word makes it: a merged header, and every other row without column lines."""
+        page.insert_text((72, 74), "Judul")
+        page.insert_text((180, 95), "Penjualan per kuartal")
+        for number, row in enumerate((("Kota", "Q1", "Q2"), ("Bandung", "11", "12"), ("Medan", "21", "22"))):
+            for column, text in enumerate(row):
+                page.insert_text((78 + column * 100, 115 + number * 20), text)
+        page.draw_rect((72, 80, 372, 160))
+        page.draw_line((72, 100), (372, 100))
+        page.draw_line((72, 120), (372, 120))
+        page.draw_line((72, 140), (372, 140))
+        page.draw_line((172, 80), (172, 160))
+        page.draw_line((272, 100), (272, 140))
+
+    def test_pdf_to_xlsx_keeps_merged_cells_and_columns(self):
+        rows = [tuple(cell.value for cell in row) for row in self._xlsx_rows(self._shaded_table)]
+        self.assertEqual(rows[0][0], "Judul")
+        self.assertEqual(rows[-4:], [
+            (None, "Penjualan per kuartal", None), ("Kota", "Q1", "Q2"), ("Bandung", 11, 12), ("Medan", 21, 22),
+        ])
+
+    def test_pdf_to_xlsx_reads_turned_pages(self):
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                rows = self._xlsx_rows(lambda page: page.insert_text((72, 100), "Baris satu"), rotation)
+                self.assertEqual(rows[0][0].value, "Baris satu")
+
+    def test_pdf_to_xlsx_only_converts_certain_numbers(self):
+        parse = pdf_to_xlsx.parse_number
+        for text, separator, value in [
+            ("1.250.000,50", ",", 1250000.5), ("1,250.50", ".", 1250.5), ("(1.000)", ",", -1000),
+            ("-5", None, -5), ("12,5%", ",", 0.125), ("Rp 7.500", ",", 7500), ("0,125", ",", 0.125),
+        ]:
+            self.assertEqual(parse(text, separator)[0], value, text)
+        for text in ["081234567890", "3171234567890123", "12.12.2026", "1.2.3", "INV-001", "10 kg", "1.250,"]:
+            self.assertIsNone(parse(text, ","), text)
+        # Could be 1250 or 1.25
+        self.assertIsNone(parse("1.250", None))
+        self.assertEqual(pdf_to_xlsx.decimal_separator(["Rp12.500", "x"]), ",")
+        self.assertEqual(pdf_to_xlsx.decimal_separator(["1,250.00", "3.5"]), ".")
+        self.assertIsNone(pdf_to_xlsx.decimal_separator(["1.250", "2026"]))
+        self.assertEqual(pdf_to_xlsx.decimal_separator(["ノート", "1,250"]), ".")
+        self.assertIsNone(pdf_to_xlsx.decimal_separator(["ノート", "1.250"]))
+
+    def test_pdf_to_xlsx_refuses_scans(self):
+        with self.assertRaises(UserError):
+            self._xlsx_rows(lambda page: page.draw_rect((50, 50, 90, 90), fill=(0, 0, 0)))
+
+    def _styled_table(self, page):
+        """A title, a table with a merged header, colours and wrapped text, and a list below it."""
+        xs, ys = (50, 130, 200, 340, 420), (80, 98, 116, 156, 176)
+        fills = [((50, 80, 420, 98), (0.85, 0.85, 0.85)), ((130, 116, 200, 156), (0.85, 0.92, 0.83)),
+                 ((130, 156, 200, 176), (0.96, 0.8, 0.8))]
+        for box, color in fills:
+            page.draw_rect(box, color=None, fill=color)
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y), color=(0.6, 0.6, 0.6), width=0.5)
+        for x in xs:
+            page.draw_line((x, 98 if x in (200, 340) else 80), (x, ys[-1]), color=(0.6, 0.6, 0.6), width=0.5)
+        page.insert_text((50, 70), "Rencana kerja", fontsize=16, fontname="hebo")
+        page.insert_text((245, 92), "Alat Satu", fontsize=9, fontname="hebo")
+        for x, text in zip(xs, ("Bagian", "Status", "Yang kurang", "Kode")):
+            page.insert_text((x + 4, 110), text, fontsize=9, fontname="hebo")
+        page.insert_text((54, 128), "Kotak surat", fontsize=9, fontname="hebo")
+        page.insert_text((134, 128), "Penuh", fontsize=9, fontname="hebo")
+        for y, text in ((128, "Folder dan izin kalender yang"), (139, "dipakai bersama di document-"), (150, "library")):
+            page.insert_text((204, y), text, fontsize=9)
+        page.insert_text((344, 128), "007", fontsize=9)
+        for x, text in ((54, "Berkas"), (134, "Batal"), (204, "=1+1"), (344, "+62")):
+            page.insert_text((x, 168), text, fontsize=9)
+        page.insert_text((55, 200), "\u00b7", fontsize=10)
+        page.insert_text((70, 200), "Kedua alat:", fontsize=10, fontname="hebo")
+        page.insert_text((128, 200), "pindahkan grup dengan tangan.", fontsize=10)
+
+    def test_pdf_to_xlsx_keeps_the_look_of_a_table(self):
+        rows = self._xlsx_rows(self._styled_table)
+        sheet = rows[0][0].parent
+        cells = {str(cell.value).split("\n")[0]: cell for row in rows for cell in row if cell.value is not None}
+        self.assertIn(f"B{cells['Alat Satu'].row}:D{cells['Alat Satu'].row}", map(str, sheet.merged_cells.ranges))
+        self.assertEqual("center", cells["Alat Satu"].alignment.horizontal)
+        self.assertEqual("FFD9EBD4", cells["Penuh"].fill.start_color.rgb)
+        self.assertEqual("FFF5CCCC", cells["Batal"].fill.start_color.rgb)
+        self.assertIsNone(cells["Berkas"].fill.fill_type)
+        self.assertTrue(cells["Kotak surat"].font.b)
+        self.assertFalse(cells["Berkas"].font.b)
+        self.assertEqual("Arial", cells["Berkas"].font.name)
+        self.assertEqual("FF000000", cells["Rencana kerja"].font.color.rgb)
+        self.assertEqual("FF999999", cells["Berkas"].border.left.color.rgb)
+        text = cells["Folder dan izin kalender yang dipakai bersama di document-library"]
+        self.assertTrue(text.alignment.wrap_text)
+        self.assertEqual("top", text.alignment.vertical)
+        self.assertGreaterEqual(sheet.row_dimensions[text.row].height, 36)
+        self.assertIn("\u00b7 Kedua alat: pindahkan grup dengan tangan.", cells)
+        self.assertEqual("007", cells["007"].value)
+
+    def test_pdf_to_xlsx_never_writes_formulas(self):
+        cells = [cell for row in self._xlsx_rows(self._styled_table) for cell in row if cell.value in ("=1+1", "+62")]
+        self.assertEqual(2, len(cells))
+        for cell in cells:
+            self.assertEqual("s", cell.data_type)
+            self.assertTrue(cell.quotePrefix)
+
+    def test_pdf_to_xlsx_joins_a_table_that_runs_over_pages(self):
+        source, target = (os.path.join(self.temp_dir.name, name) for name in ("long.pdf", "long.xlsx"))
+        with fitz.open() as doc:
+            for number in range(3):
+                page = doc.new_page()
+                rows = [("No", "Nama")] + [(str(number * 5 + i + 1), f"Orang {number * 5 + i + 1}") for i in range(5)]
+                for i in range(len(rows) + 1):
+                    page.draw_line((50, 60 + 20 * i), (300, 60 + 20 * i))
+                for x in (50, 100, 300):
+                    page.draw_line((x, 60), (x, 60 + 20 * len(rows)))
+                for i, row in enumerate(rows):
+                    page.insert_text((55, 74 + 20 * i), row[0])
+                    page.insert_text((105, 74 + 20 * i), row[1])
+                page.insert_text((250, 820), f"Halaman {number + 1} dari 3", fontsize=8)
+            doc.save(source)
+        pdf_to_xlsx.convert_pdf_to_xlsx(source, target)
+        book = openpyxl.load_workbook(target)
+        self.assertEqual(1, len(book.worksheets))
+        rows = [row[:2] for row in book.active.iter_rows(values_only=True) if row[1]]
+        self.assertEqual([("No", "Nama")] + [(n, f"Orang {n}") for n in range(1, 16)], rows)
+        self.assertEqual("$1:$1", book.active.print_title_rows)
+
+    def test_pdf_to_xlsx_dates(self):
+        parse = pdf_to_xlsx.parse_date
+        self.assertEqual("2026-05-07", str(parse("07/05/2026", True)[0]))
+        self.assertEqual("2026-07-05", str(parse("07/05/2026", False)[0]))
+        self.assertEqual("2026-05-12", str(parse("12 Mei 2026", None)[0]))
+        for text, day_first in (("07/05/2026", None), ("31/02/2026", True), ("12 mei 2026", None), ("1.2.2026.3", True)):
+            self.assertIsNone(parse(text, day_first), text)
+        self.assertTrue(pdf_to_xlsx.day_comes_first(["01/02/2026", "13/02/2026"]))
+        self.assertIsNone(pdf_to_xlsx.day_comes_first(["01/02/2026"]))
+
+    def test_image_ops_images_to_pdf_and_compress(self):
+        img_path = os.path.join(self.temp_dir.name, "test.png")
+        im = Image.new("RGB", (200, 200), color="blue")
+        im.save(img_path)
+
+        out_pdf = os.path.join(self.temp_dir.name, "from_img.pdf")
+        image_ops.images_to_pdf([img_path], out_pdf)
+        self.assertTrue(os.path.exists(out_pdf))
+
+        out_comp = os.path.join(self.temp_dir.name, "compressed.jpg")
+        image_ops.compress_image(img_path, out_comp, quality=70)
+        self.assertTrue(os.path.exists(out_comp))
+
+    def _images_to_pdf(self, *images, **options):
+        """Save (name, image, save options) and return the pages as pixmaps of 72 dpi."""
+        paths = []
+        for name, im, save_options in images:
+            paths.append(os.path.join(self.temp_dir.name, name))
+            im.save(paths[-1], **save_options)
+        out_pdf = os.path.join(self.temp_dir.name, "pictures.pdf")
+        image_ops.images_to_pdf(paths, out_pdf, **options)
+        return fitz.open(out_pdf)
+
+    def test_images_to_pdf_refuses_unreadable_pictures(self):
+        good = os.path.join(self.temp_dir.name, "good.png")
+        bad = os.path.join(self.temp_dir.name, "bad.jpg")
+        Image.new("RGB", (20, 20)).save(good)
+        with open(bad, "wb") as f:
+            f.write(b"not a picture")
+        with self.assertRaisesRegex(UserError, "nomor 2"):
+            image_ops.images_to_pdf([good, bad], os.path.join(self.temp_dir.name, "x.pdf"))
+
+    def test_pdf_to_xlsx_small_print_keeps_its_layout(self):
+        """A sheet printed very small: letters of a normal size, dotted lines, empty lines, one sheet and its pages."""
+        source, target = (os.path.join(self.temp_dir.name, n) for n in ("kecil.pdf", "kecil.xlsx"))
+        doc = fitz.open()
+        for number in (1, 2):
+            page = doc.new_page()
+            xs = [50, 90, 150, 200, 250, 300, 350] + ([400] if number == 1 else []) + [450]
+            page.draw_rect(fitz.Rect(50, 60, 450, 68), color=None, fill=(0.3, 0.5, 0.7))
+            page.insert_text((52, 66), f"Bagian {number}", fontsize=4)
+            page.insert_text((52, 74), "Riwayat", fontsize=4)
+            for y in (76, 90, 200):
+                page.draw_line((50, y), (450, y), width=0.7)
+            for x in xs:
+                outer = x in (50, 450)
+                page.draw_line((x, 60 if outer else 76), (x, 200), width=0.3, dashes=None if outer else "[0.3 0.6] 0")
+            for index, x in enumerate(xs[:-1]):
+                page.insert_text((x + 2, 85), f"Kolom {index}", fontsize=4)
+            for y, text in ((100, "[OS]"), (105, "Linux"), (115, "[DB]"), (120, "SQLite")):
+                page.insert_text((92, y), text, fontsize=4)
+            page.insert_text((290, 820), f"000{number}", fontsize=4)
+        doc.save(source)
+        doc.close()
+
+        pdf_to_xlsx.convert_pdf_to_xlsx(source, target)
+        book = openpyxl.load_workbook(target)
+        self.assertEqual(1, len(book.worksheets))
+        sheet = book.active
+        cells = {str(c.value): c for row in sheet.iter_rows() for c in row if c.value is not None}
+        self.assertIn("[OS]\nLinux\n\n[DB]\nSQLite", cells)
+        self.assertGreaterEqual(cells["Riwayat"].font.size, 9)
+        self.assertEqual("dotted", cells["Kolom 1"].border.left.style)
+        self.assertTrue(cells["Bagian 1"].fill.fill_type)
+        self.assertFalse(cells["Riwayat"].fill.fill_type)
+        self.assertEqual("000&P", sheet.oddFooter.center.text)
+        self.assertNotIn("0001", cells)
+        self.assertEqual([cells["Bagian 2"].row - 1], [b.id for b in sheet.row_breaks.brk])
+
+    def test_pdf_to_xlsx_formulas(self):
+        """Totals and products become formulas with the number of the PDF; numbers that prove nothing stay numbers."""
+        source, target = (os.path.join(self.temp_dir.name, n) for n in ("faktur.pdf", "faktur.xlsx"))
+        rows = [("Barang", "Qty", "Harga", "Jumlah"), ("Kertas", "3", "45.000", "135.000"),
+                ("Tinta", "2", "87.500", "175.000"), ("Map", "12", "2.250", "27.000"), ("Pena", "7", "3.500", "24.500"),
+                ("Total", "", "", "361.500"), ("Total lama", "", "", "400.000")]
+        doc = fitz.open()
+        page = doc.new_page()
+        for index in range(len(rows) + 1):
+            page.draw_line((50, 50 + 20 * index), (450, 50 + 20 * index))
+        for x in (50, 150, 250, 350, 450):
+            page.draw_line((x, 50), (x, 50 + 20 * len(rows)))
+        for index, row in enumerate(rows):
+            for column, text in enumerate(row):
+                page.insert_text((55 + 100 * column, 64 + 20 * index), text, fontsize=10)
+        doc.save(source)
+        doc.close()
+
+        pdf_to_xlsx.convert_pdf_to_xlsx(source, target)
+        cells = [[c.value for c in row] for row in openpyxl.load_workbook(target).active.iter_rows()]
+        known = [[c.value for c in row] for row in openpyxl.load_workbook(target, data_only=True).active.iter_rows()]
+        self.assertEqual("=B2*C2", cells[1][3])
+        self.assertEqual("=B5*C5", cells[4][3])
+        self.assertEqual("=SUM(D2:D5)", cells[5][3])
+        self.assertEqual(400000, cells[6][3])
+        self.assertEqual([135000, 175000, 27000, 24500, 361500], [row[3] for row in known[1:6]])
+
+    def test_formulas_only_where_the_numbers_prove_them(self):
+        def found(rows, labels=()):
+            numbers = {(r, c): formulas.Number(Decimal(str(v)), 0, False, False, False)
+                       for r, row in enumerate(rows, start=1) for c, v in enumerate(row, start=2) if v is not None}
+            texts = {(r, 1): text for r, text in labels}
+            return formulas.checked(formulas.find_formulas(numbers, texts, set()), numbers, set())
+
+        # One row that disagrees, a total that is not the sum, a total of one row, and small numbers that agree by chance
+        self.assertEqual({}, found([(3, 4500, 13500), (7, 1250, 8750), (4, 990, 3960), (6, 810, 4861)]))
+        self.assertEqual({}, found([(100,), (250,), (351,)], [(3, "Total")]))
+        self.assertEqual({}, found([(100,), (100,)], [(2, "Total")]))
+        self.assertEqual({}, found([(1, 2, 3), (2, 3, 5), (3, 4, 7)]))
+        self.assertEqual({(3, 2): "SUM(B1:B2)", (6, 2): "SUM(B4:B5)", (7, 2): "SUM(B3,B6)"}, found(
+            [(110,), (250,), (360,), (75,), (25,), (100,), (460,)], [(3, "Subtotal"), (6, "Subtotal"), (7, "Total")]))
+        self.assertEqual({(3, 2): "B1-B2"}, found([(900,), (150,), (750,)], [(2, "Diskon"), (3, "Total")]))
+
+    def test_images_to_pdf_keeps_photo_pixels(self):
+        photo = Image.effect_noise((3000, 2000), 50).convert("RGB")
+        with self._images_to_pdf(("photo.jpg", photo, {"quality": 90})) as doc:
+            info = doc[0].get_image_info()[0]
+            self.assertEqual((info["width"], info["height"]), (3000, 2000))
+
+    def test_images_to_pdf_follows_exif_orientation(self):
+        photo = Image.new("RGB", (400, 200), "white")
+        photo.paste((255, 0, 0), (0, 0, 100, 200))  # Displayed on top after turning clockwise
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        with self._images_to_pdf(("phone.jpg", photo, {"exif": exif})) as doc:
+            page = doc[0]
+            self.assertLess(page.rect.width, page.rect.height)
+            red = page.get_pixmap().pixel(int(page.rect.width / 2), 60)
+            self.assertGreater(red[0] - red[1], 200)
+
+    def test_images_to_pdf_keeps_16_bit_and_transparent_pictures(self):
+        grey = Image.new("I;16", (100, 100), 20000)
+        clear = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+        with self._images_to_pdf(("grey.png", grey, {}), ("clear.png", clear, {})) as doc:
+            center = lambda page: page.get_pixmap().pixel(int(page.rect.width / 2), int(page.rect.height / 2))
+            self.assertAlmostEqual(center(doc[0])[0], 20000 / 257, delta=3)
+            self.assertEqual(center(doc[1]), (255, 255, 255))
+
+    def test_images_to_pdf_page_options(self):
+        picture = ("a.png", Image.new("RGB", (200, 100), "blue"), {})
+        with self._images_to_pdf(picture, orientation="portrait", margin=0) as doc:
+            page = doc[0]
+            self.assertLess(page.rect.width, page.rect.height)
+            self.assertAlmostEqual(page.get_image_info()[0]["bbox"][0], 0, delta=0.5)
+
+    def test_images_to_pdf_with_ocr(self):
+        im = Image.new("RGB", (900, 300), "white")
+        ImageDraw.Draw(im).text((40, 100), "KUITANSI CONTOH", fill="black", font_size=70)
+        # Languages that are not installed are left out
+        for lang in ("ind+eng", "xxx+eng"):
+            with self._images_to_pdf(("scan.png", im, {}), ocr=True, lang=lang) as doc:
+                self.assertIn("CONTOH", doc[0].get_text())
+
+    def test_ocr_without_its_language_fails(self):
+        im = Image.new("RGB", (100, 100), "white")
+        with self.assertRaises(RuntimeError):
+            self._images_to_pdf(("scan.png", im, {}), ocr=True, lang="xxx")
+
+    def _scan(self, rows, font="helv", turn=0, skew=0.0, dpi=200, blur=0, head=(0.75, 0.88, 0.97), lines=0.8):
+        """A PDF that holds a picture of a table, like those of a scanner."""
+        drawing = fitz.open()
+        page = drawing.new_page()
+        across = [60, 230, 330, 450]
+        page.insert_text((60, 70), rows[0][0], fontsize=16, fontname=font)
+        for number, row in enumerate(rows[1:]):
+            top = 90 + 24 * number
+            for left, right, text in zip(across, across[1:], row):
+                box = fitz.Rect(left, top, right, top + 24)
+                if lines:
+                    page.draw_rect(box, width=lines, color=(0, 0, 0), fill=head if number == 0 else None)
+                wide = fitz.get_text_length(text, fontname=font, fontsize=11)
+                page.insert_text((right - 4 - wide if text[0].isdigit() else left + 4, top + 16), text, fontsize=11, fontname=font,
+                                 color=(1, 1, 1) if lines and number == 0 and sum(head) < 1.5 else (0, 0, 0))
+        pixels = page.get_pixmap(dpi=dpi)
+        picture = Image.frombytes("RGB", (pixels.width, pixels.height), pixels.samples)
+        if skew:
+            picture = picture.rotate(skew, resample=Image.BICUBIC, fillcolor=(250, 250, 250))
+        if blur:
+            picture = picture.filter(ImageFilter.GaussianBlur(blur))
+        picture = picture.rotate(turn, expand=True)
+        data = io.BytesIO()
+        picture.save(data, "JPEG", quality=80)
+        doc = fitz.open()
+        paper = doc.new_page(width=picture.width * 72 / dpi, height=picture.height * 72 / dpi)
+        paper.insert_image(paper.rect, stream=data.getvalue())
+        return doc
+
+    def _convert(self, doc):
+        source, target = (os.path.join(self.temp_dir.name, n) for n in ("scan.pdf", "scan.xlsx"))
+        doc.save(source)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            pdf_to_xlsx.convert_pdf_to_xlsx(source, target)
+        self.book = openpyxl.load_workbook(target)
+        return self.book.active, said.getvalue()
+
+    STOCK = [["Daftar Stok Gudang"], ["Nama barang", "Jumlah", "Nilai"], ["Kertas putih", "12", "1,250,000"],
+             ["Tinta hitam", "8", "640,000"], ["Map plastik", "36", "99,000"], ["Pensil warna", "105", "2,000,900"]]
+
+    def _values(self, sheet):
+        return [[c.value for c in row if c.value is not None] for row in sheet.iter_rows() if any(c.value is not None for c in row)]
+
+    def test_scan_becomes_a_table(self):
+        expected = [["Daftar Stok Gudang"], ["Nama barang", "Jumlah", "Nilai"], ["Kertas putih", 12, 1250000],
+                    ["Tinta hitam", 8, 640000], ["Map plastik", 36, 99000], ["Pensil warna", 105, 2000900]]
+        for look in ({}, {"skew": 1.4}, {"turn": 90}, {"turn": 180}, {"dpi": 150, "blur": 0.6}):
+            with self.subTest(look):
+                sheet, said = self._convert(self._scan(self.STOCK, **look))
+                self.assertEqual(self._values(sheet), expected)
+                self.assertIn("NOTICE: scanned=1 unread=0", said)
+                header = next(c for row in sheet.iter_rows() for c in row if c.value == "Nama barang")
+                self.assertEqual(header.border.left.style, "thin")
+                red, green, blue = (int(header.fill.fgColor.rgb[i:i + 2], 16) for i in (2, 4, 6))
+                self.assertTrue(red < green < blue and blue > 235, header.fill.fgColor.rgb)
+
+    def test_scan_with_light_letters_on_a_dark_head(self):
+        for look in ({}, {"dpi": 150, "skew": 0.6, "blur": 0.5}):
+            for head in ((0.12, 0.31, 0.47), (0.93, 0.49, 0.19)):
+                with self.subTest(head=head, **look):
+                    sheet, said = self._convert(self._scan(self.STOCK, head=head, lines=0.6, **look))
+                    self.assertIn(["Nama barang", "Jumlah", "Nilai"], self._values(sheet))
+                    self.assertIn(["Kertas putih", 12, 1250000], self._values(sheet))
+
+    def test_scan_keeps_lone_digits_without_ruling_lines(self):
+        rows = [["Daftar Stok"], ["Nama barang", "No", "Nilai"]] + [[f"Kertas {c}", str(n), "1,250,000"] for n, c in enumerate("ABCDE", 1)]
+        sheet, _ = self._convert(self._scan(rows, lines=0))
+        for n, c in enumerate("ABCDE", 1):
+            self.assertIn([f"Kertas {c}", n, 1250000], self._values(sheet))
+
+    def test_japanese_scan(self):
+        rows = [["在庫の一覧表"], ["商品の名前", "数量", "金額"], ["印刷用紙", "12", "25,000"], ["事務用品", "30", "8,400"],
+                ["会議室の椅子", "6", "64,200"]]
+        sheet, _ = self._convert(self._scan(rows, font="japan", dpi=300))
+        self.assertEqual(self._values(sheet), [["在庫の一覧表"], ["商品の名前", "数量", "金額"], ["印刷用紙", 12, 25000],
+                                               ["事務用品", 30, 8400], ["会議室の椅子", 6, 64200]])
+
+    def test_text_pages_and_scans_in_one_file(self):
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Halaman dengan teks biasa", fontsize=12)
+        doc.insert_pdf(self._scan(self.STOCK))
+        noise = io.BytesIO()
+        Image.effect_noise((400, 560), 60).save(noise, "PNG")
+        page = doc.new_page()
+        page.insert_image(page.rect, stream=noise.getvalue())
+        sheet, said = self._convert(doc)
+        values = [row for sheet in self.book for row in self._values(sheet)]
+        self.assertIn(["Halaman dengan teks biasa"], values)
+        self.assertIn(["Tinta hitam", 8, 640000], values)
+        # What cannot be read is shown as it is
+        self.assertEqual(sum(len(sheet._images) for sheet in self.book), 1)
+        self.assertIn("scanned=2 unread=1", said)
+
+    def test_too_many_scans_and_unreadable_ones(self):
+        many = fitz.open()
+        for _ in range(pdf_to_xlsx.MAX_SCANNED + 1):
+            many.insert_pdf(self._scan(self.STOCK, dpi=72))
+        with self.assertRaisesRegex(UserError, "paling banyak"):
+            self._convert(many)
+        noise = io.BytesIO()
+        Image.effect_noise((400, 560), 60).save(noise, "PNG")
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_image(page.rect, stream=noise.getvalue())
+        with self.assertRaisesRegex(UserError, "tidak terbaca"):
+            self._convert(doc)
+
+    def test_doubtful_text_gets_a_note(self):
+        sheet, said = self._convert(self._scan(self.STOCK, dpi=80, blur=0.7))
+        notes = sum(c.comment is not None for row in sheet.iter_rows() for c in row)
+        self.assertGreater(notes, 0)
+        self.assertIn(f"doubtful={notes}", said)
+
+    def test_thousands_are_written_in_one_way(self):
+        def lines(*texts):
+            return [(0, 0, 9, 9, 9, 9, [(0, 9, 0, 9, text, 90)]) for text in texts]
+
+        blank = np.full((20, 20), 255, np.uint8)
+        found = lines("1,250,000", "640.000", "99,000", "8.02", "Rp5,000")
+        scan_content.one_mark(found, blank)
+        self.assertEqual([line[6][0][4] for line in found], ["1,250,000", "640,000", "99,000", "8.02", "Rp5,000"])
+        self.assertLess(found[1][6][0][5], scan_content.SURE)
+
+    def test_pdf_to_images_rendering(self):
+        src_pdf = os.path.join(self.temp_dir.name, "render.pdf")
+        self._create_sample_pdf(src_pdf, "Render Page 1")
+
+        out_zip = os.path.join(self.temp_dir.name, "rendered.zip")
+        pdf_to_images.pdf_to_images(src_pdf, out_zip, fmt="jpg", dpi=150)
+        self.assertTrue(os.path.exists(out_zip))
+
+        with zipfile.ZipFile(out_zip, "r") as z:
+            names = z.namelist()
+            self.assertGreaterEqual(len(names), 1)
+            self.assertTrue(names[0].endswith(".jpg"))
+
+    def test_ocr_pdf_searchable_text_layer(self):
+        # Create an image containing bold text to OCR
+        img_path = os.path.join(self.temp_dir.name, "scan_text.png")
+        im = Image.new("RGB", (600, 200), color="white")
+        draw = ImageDraw.Draw(im)
+        draw.text((30, 80), "PDFUMI OCR SEARCHABLE TEST", fill="black", font_size=32)
+        im.save(img_path)
+
+        # Wrap image in PDF
+        raw_pdf = os.path.join(self.temp_dir.name, "raw_scan.pdf")
+        image_ops.images_to_pdf([img_path], raw_pdf)
+        self.assertTrue(os.path.exists(raw_pdf))
+
+        # Run OCR
+        ocr_out = os.path.join(self.temp_dir.name, "ocr_searchable.pdf")
+        words = ocr_pdf.ocr_pdf(raw_pdf, ocr_out, lang="ind+eng")
+        self.assertTrue(os.path.exists(ocr_out))
+        self.assertGreater(words, 0)
+
+        # Verify text is selectable/searchable
+        doc = fitz.open(ocr_out)
+        extracted = doc[0].get_text()
+        self.assertIn("PDFUMI", extracted)
+        doc.close()
+
+    SENTENCES = (
+        "Warga diharapkan hadir di balai pada hari Minggu",
+        "Mohon membawa sapu dan sarung tangan masing-masing",
+        "Biaya konsumsi diambil dari kas warga setempat",
+    )
+
+    def scan_of(self, lines, font=None, tilt=0, rotation=0):
+        picture = Image.new("L", (1654, 1000), 255)
+        draw = ImageDraw.Draw(picture)
+        for number, line in enumerate(lines):
+            draw.text((120, 150 + 110 * number), line, fill=0, font=font, **({} if font else {"font_size": 42}))
+        picture = picture.rotate(tilt, fillcolor=255, resample=Image.BICUBIC).rotate(rotation, expand=True)
+        stream = io.BytesIO()
+        picture.save(stream, "PNG")
+        doc = fitz.open()
+        page = doc.new_page(width=picture.width * 0.36, height=picture.height * 0.36)
+        page.insert_image(page.rect, stream=stream.getvalue())
+        page.set_rotation(rotation)
+        return doc
+
+    def test_scan_text_has_real_spaces_in_place(self):
+        for tilt, rotation in ((0, 0), (3, 0), (-1.5, 90), (0, 270)):
+            with self.subTest(tilt=tilt, rotation=rotation):
+                doc = self.scan_of(self.SENTENCES, tilt=tilt, rotation=rotation)
+                ocr_pdf.add_text_layer(doc, "ind+eng")
+                doc = fitz.open("pdf", doc.tobytes(garbage=3))
+                page = doc[0]
+                letters = [
+                    letter for block in page.get_text("rawdict", flags=0)["blocks"] for line in block["lines"]
+                    for span in line["spans"] for letter in span["chars"]
+                ]
+                self.assertFalse([letter for letter in letters if letter.get("synthetic")])
+                text = "".join(letter["c"] for letter in letters)
+                for sentence in self.SENTENCES:
+                    self.assertIn(sentence, text)
+                # Each word lies on its ink
+                gray = page.get_pixmap(dpi=72, colorspace=fitz.csGRAY)
+                shown = np.frombuffer(gray.samples, np.uint8).reshape(gray.height, gray.stride)
+                for word in page.get_text("words"):
+                    box = fitz.Rect(word[:4]) * page.rotation_matrix
+                    part = shown[max(int(box.y0), 0):int(box.y1) + 1, int(box.x0):int(box.x1) + 1]
+                    self.assertLess(part.min(), 140, word)
+
+    def test_scan_text_keeps_what_was_on_the_page(self):
+        doc = self.scan_of(self.SENTENCES)
+        doc[0].insert_text((50, 340), "Page 1", fontsize=10)
+        ocr_pdf.add_text_layer(doc, "eng")
+        doc = fitz.open("pdf", doc.tobytes())
+        self.assertIn("Page 1", doc[0].get_text())
+        self.assertEqual(len(doc[0].get_images()), 1)
+
+    def test_japanese_scan_text_has_no_false_spaces(self):
+        sentences = ("来週の火曜日に避難訓練を行います", "机の下に入って頭を守ってください")
+        doc = self.scan_of(sentences, font=ImageFont.truetype(io.BytesIO(fitz.Font("japan").buffer), 42))
+        ocr_pdf.add_text_layer(doc, "jpn")
+        text = fitz.open("pdf", doc.tobytes())[0].get_text()
+        self.assertNotRegex(text.strip(), "[ \u3000·]")
+        self.assertIn("避難訓練", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
