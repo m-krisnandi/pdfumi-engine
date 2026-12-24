@@ -6,6 +6,7 @@
 3. Word leaves a quarter of a letter free between Japanese and Latin letters or digits, which moves the ends of lines.
 4. x2t writes vertical Japanese pages horizontally. Such a page is written lying down with letters that are turned to
    the left, and finish() turns the page to the right in the PDF.
+5. x2t draws tables that run from right to left from left to right, see rtl_tables.py.
 """
 import copy
 import math
@@ -15,6 +16,8 @@ import sys
 import zipfile
 import zlib
 from xml.etree import ElementTree
+
+import rtl_tables
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
@@ -388,11 +391,13 @@ def change(source):
     roots = {}
     for name, text in texts.items():
         # Names of namespaces matter to Word files: attributes such as mc:Ignorable list them
-        for prefix, address in re.findall(rb'xmlns:([\w.-]+)="([^"]+)"', text):
-            if not re.fullmatch(rb"ns\d+", prefix):
-                ElementTree.register_namespace(prefix.decode(), address.decode())
+        keep_prefixes(text)
         roots[name] = ElementTree.fromstring(text)
     changed = {name for name, root in roots.items() if swap_fonts(root)}
+    turned_tables = {name for name, root in roots.items() if re.match(r"word/(document|header|footer|footnotes|endnotes)", name)
+                     and rtl_tables.turn_word_tables(root, roots.get("word/styles.xml"))}
+    if turned_tables:
+        changed |= turned_tables | ({"word/styles.xml"} & set(roots))
     theme = theme_fonts(next((root for name, root in roots.items() if name.startswith("word/theme/")), None))
     styles = Styles(roots.get("word/styles.xml"), theme)
     body = roots["word/document.xml"].find(W + "body")
@@ -424,6 +429,12 @@ def change(source):
     if changed - lists or any(WIDE.search("".join(root.itertext())) for root in roots.values()):
         rewrite(source, {name: with_namespaces(roots[name], texts[name]) for name in changed})
     return turned
+
+
+def keep_prefixes(text):
+    for prefix, address in re.findall(rb'xmlns:([\w.-]+)="([^"]+)"', text):
+        if not re.fullmatch(rb"ns\d+", prefix):
+            ElementTree.register_namespace(prefix.decode(), address.decode())
 
 
 def with_namespaces(root, text):

@@ -4,6 +4,9 @@ from collections import Counter, namedtuple
 
 import pymupdf
 
+import zawgyi
+from marks import DOUBTFUL, NOTHING
+
 # Doubt is for text from a picture that may have been read wrongly
 Style = namedtuple("Style", "family size bold italic color underline strike script doubt", defaults=[False])
 # A horizontal line is at y, from x to x. Dashed is False, "dashed" or "dotted".
@@ -134,10 +137,15 @@ def enlargement(doc):
     return 1
 
 
+SILENT = "\u200b\ufeff\u200e\u200f" + NOTHING + DOUBTFUL
+
+
 def read_text(page, zoom=1):
     pieces = []
     seen = set()
-    for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]:
+    blocks = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
+    zawgyi.mend(blocks, page)
+    for block in blocks:
         for line in block.get("lines", []):
             chars, sizes = [], []
             y0 = y1 = base = None
@@ -151,7 +159,7 @@ def read_text(page, zoom=1):
                     1 if flags & 1 else 0)
                 for char in span["chars"]:
                     text = char["c"]
-                    if text in "\u200b\ufeff\u200e\u200f" or (ord(text[0]) < 32 and text != "\t"):
+                    if text in SILENT or (ord(text[0]) < 32 and text != "\t"):
                         continue
                     text = " " if text in "\t\xa0" else text
                     cx0, cy0, cx1, cy1 = (value * zoom for value in char["bbox"])

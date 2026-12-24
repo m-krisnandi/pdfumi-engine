@@ -30,6 +30,7 @@ import zipfile
 
 import compress_pdf
 import fixed_page
+import glyph_text
 import formulas
 import pdf_to_docx
 import pdf_to_xlsx
@@ -39,6 +40,8 @@ import ocr_pdf
 import rtl_page
 import scan_content
 import writing_order
+import marks
+import zawgyi
 from user_error import UserError
 
 class TestNativeEngine(unittest.TestCase):
@@ -127,13 +130,101 @@ class TestNativeEngine(unittest.TestCase):
         sizes = []
         for target_kb in (100000, 250, 1):
             out_pdf = os.path.join(self.temp_dir.name, f"target_{target_kb}.pdf")
-            compress_pdf.compress_to_target(src_pdf, out_pdf, target_kb * 1024)
+            compress_pdf.compress_to_target(src_pdf, out_pdf, target_kb)
             sizes.append(os.path.getsize(out_pdf))
             with fitz.open(out_pdf) as doc:
                 self.assertEqual(2, len(doc))
-        self.assertLessEqual(sizes[1], 250 * 1024)
+        self.assertLessEqual(sizes[1], 250_000)
         self.assertGreater(sizes[0], sizes[1])
         self.assertGreater(sizes[2], 1024, "an impossible target gives the smallest file, not an error")
+
+    def _fit(self, doc, target_kb):
+        src_pdf, out = (os.path.join(self.temp_dir.name, name) for name in ("in.pdf", "out.bin"))
+        doc.save(src_pdf)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            compress_pdf.compress_to_target(src_pdf, out, target_kb, with_sharper=True)
+        notice = dict(part.split("=") for part in said.getvalue().split()[1:])
+        with open(out, "rb") as file:
+            data = file.read()
+        return notice, data[int(notice["sharper"]):], data[:int(notice["sharper"])]
+
+    def test_slides_full_of_photos_fit_and_keep_their_text(self):
+        for with_field in (False, True):
+            with self.subTest(with_field=with_field), fitz.open() as doc:
+                for number in range(8):
+                    page = doc.new_page(width=960, height=540)
+                    small = Image.effect_noise((60, 34), 90).convert("RGB")
+                    photo, alpha = io.BytesIO(), io.BytesIO()
+                    small.resize((1920, 1080), Image.BICUBIC).save(photo, "JPEG", quality=95)
+                    page.insert_image(page.rect, stream=photo.getvalue())
+                    cut = Image.effect_noise((30, 30), 90).convert("RGB").resize((500, 500), Image.BICUBIC)
+                    cut.putalpha(Image.radial_gradient("L").resize((500, 500)))
+                    cut.save(alpha, "PNG")
+                    page.insert_image(fitz.Rect(600, 100, 850, 350), stream=alpha.getvalue())
+                    page.insert_text((60, 100), f"Slide {number} heading", fontsize=30)
+                if with_field:
+                    field = fitz.Widget()
+                    field.field_name, field.field_type, field.rect = "name", fitz.PDF_WIDGET_TYPE_TEXT, fitz.Rect(60, 200, 300, 230)
+                    doc[0].add_widget(field)
+                notice, small_file, sharper = self._fit(doc, 100)
+                self.assertEqual("softer", notice["fit"])
+                self.assertLessEqual(len(small_file), 100_000)
+                self.assertGreater(len(sharper), len(small_file))
+                for data in (small_file, sharper):
+                    with fitz.open("pdf", data) as result:
+                        self.assertEqual([f"Slide {n} heading" for n in range(8)], [p.get_text().strip() for p in result])
+                        self.assertEqual(with_field, bool(result.is_form_pdf))
+                        self.assertTrue(any(image[1] for image in result[0].get_images()), "the soft edge is kept")
+
+    def test_a_long_scan_becomes_black_and_white_before_it_becomes_unreadable(self):
+        with fitz.open() as doc:
+            for number in range(5):
+                paper = Image.new("RGB", (1654, 2339), (250, 248, 240))
+                draw = ImageDraw.Draw(paper)
+                for row in range(40):
+                    draw.text((150, 150 + row * 50), f"{number} {row}: the quick brown fox jumps over the lazy dog", fill=(20, 20, 60), font_size=30)
+                grain = Image.effect_noise(paper.size, 12).convert("RGB")
+                picture = io.BytesIO()
+                Image.blend(paper, grain, 0.1).save(picture, "JPEG", quality=95)
+                page = doc.new_page()
+                page.insert_image(page.rect, stream=picture.getvalue())
+            notice, small_file, sharper = self._fit(doc, 150)
+        self.assertEqual("mono", notice["fit"])
+        self.assertLessEqual(len(small_file), 150_000)
+        self.assertGreater(len(sharper), len(small_file))
+        with fitz.open("pdf", small_file) as result:
+            self.assertEqual(5, len({page.get_images()[0][0] for page in result}), "every page has a picture of its own")
+            for page in result:
+                self.assertEqual([round(v) for v in page.rect], [round(v) for v in page.get_image_info()[0]["bbox"]])
+            shade = result[0].get_pixmap(colorspace=fitz.csGRAY).samples
+            self.assertGreater(sum(shade) / len(shade), 200, "ink stays dark on white paper")
+
+    def test_only_paper_becomes_black_and_white(self):
+        for colour, is_paper in (((250, 248, 240), True), ((225, 205, 175), False), ((120, 170, 240), False)):
+            with self.subTest(colour=colour), fitz.open() as doc:
+                page = doc.new_page()
+                page.draw_rect(page.rect, fill=[part / 255 for part in colour], color=None)
+                page.draw_circle((450, 700), 50, color=(0.6, 0.1, 0.2), width=4)
+                self.assertEqual(is_paper, bool(compress_pdf.fit_pdf.is_paper(page)))
+                page.draw_rect((60, 60, 260, 300), fill=(0.3, 0.3, 0.3), color=None)
+                self.assertFalse(compress_pdf.fit_pdf.is_paper(page), "a dark picture is lost in black and white")
+
+    def test_drawings_that_are_too_big_become_pictures(self):
+        with fitz.open() as doc:
+            page = doc.new_page()
+            shape = page.new_shape()
+            for n in range(40000):
+                shape.draw_line((50 + n * 7919 % 500, 100 + n * 104729 % 600), (50 + n * 1299709 % 500, 100 + n * 15485863 % 600))
+            shape.finish(width=0.1)
+            shape.commit()
+            notice, small_file, sharper = self._fit(doc, 60)
+        self.assertIn(notice["fit"], ("pictures", "unreadable"))
+        self.assertLessEqual(len(small_file), 60_000)
+        self.assertGreater(len(sharper), len(small_file))
+
+    def test_the_limit_is_safe_for_both_ways_of_counting(self):
+        self.assertEqual([200_000, 1_000_000, 5_000_000], [compress_pdf.fit_pdf.limit_of(kb) for kb in (200, 1024, 5120)])
 
     def test_compress_pdf_keeps_page_orientation(self):
         for upright in (True, False):
@@ -1102,6 +1193,112 @@ class TestNativeEngine(unittest.TestCase):
         self.assertIn("避難訓練", text)
 
 
+class GlyphTextTest(unittest.TestCase):
+    """PDFs that look right while their fonts name the wrong letters."""
+    TEXT = ["The workshop opens at eight and closes at five.", "Every tool is checked before it goes back to its shelf,",
+            "and repairs are written down in the log by hand.", "Quarterly budget: 4,500 for paint, 120 for brushes."]
+
+    def pdf(self, change=None):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_font(fontname="F0", fontfile="/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf")
+        for number, text in enumerate(self.TEXT):
+            page.insert_text((60, 80 + 24 * number), text, fontname="F0", fontsize=12)
+        doc.subset_fonts()
+        doc = pymupdf.open(stream=doc.tobytes(garbage=3), filetype="pdf")
+        for xref in {font[0] for font in doc[0].get_fonts()} if change else ():
+            number = int(doc.xref_get_key(xref, "ToUnicode")[1].split()[0])
+            known = change(glyph_text.read_map(doc.xref_stream(number)))
+            doc.update_stream(number, glyph_text.write_map(known, True))
+        return pymupdf.open(stream=doc.tobytes(), filetype="pdf")
+
+    @staticmethod
+    def shuffled(known):
+        codes = [code for code, text in known.items() if text.strip()]
+        return {**known, **{code: known[other] for code, other in zip(codes, codes[7:] + codes[:7])}}
+
+    @staticmethod
+    def words(doc):
+        return " ".join(doc[0].get_text().split())
+
+    def test_wrong_letters_are_corrected(self):
+        damaged = self.pdf(self.shuffled)
+        self.assertNotIn("workshop", self.words(damaged))
+        doc, report = glyph_text.mended(damaged)
+        self.assertEqual(" ".join(self.TEXT), self.words(doc))
+        self.assertTrue(report.changed)
+        self.assertFalse(report.unsure)
+
+    def test_missing_letters_are_found(self):
+        doc, report = glyph_text.mended(self.pdf(lambda known: {0xfffe: "x"}))
+        self.assertEqual(" ".join(self.TEXT), self.words(doc))
+        self.assertTrue(report.changed)
+
+    def test_unknown_shapes_are_read_from_the_page(self):
+        damaged = self.pdf(self.shuffled)
+        with unittest.mock.patch("glyph_text.choices_for", return_value={}):
+            doc, report = glyph_text.mended(damaged)
+        right = set(" ".join(self.TEXT).split())
+        found = {word.replace(marks.DOUBTFUL, "") for word in self.words(doc).split()}
+        self.assertGreater(len(right & found), 0.8 * len(right))
+        self.assertTrue(report.changed)
+
+    def test_names_of_a_font_are_compared_plainly(self):
+        self.assertEqual(zawgyi.plain_name("ABCDEF+Noto Sans Myanmar Regular"), zawgyi.plain_name("NotoSansMyanmar-Regular"))
+
+    def test_exchanged_japanese_and_arabic_letters_look_wrong(self):
+        good = "\u5f53\u5e97\u3067\u306f\u6bce\u671d\u65b0\u3057\u3044\u91ce\u83dc\u3092\u4ed5\u5165\u308c\u3066\u3044\u307e\u3059\u3002 2027 Sales " * 4
+        self.assertFalse(glyph_text.glyph_reading.looks_wrong(good))
+        letters = [c for c in good if c != " "]
+        self.assertTrue(glyph_text.glyph_reading.looks_wrong("".join(letters[n * 37 % len(letters)] for n in range(len(letters)))))
+
+    def test_odd_letter_maps_are_read(self):
+        data = b"2 beginbfchar\n<0001> <1f600>\n<0002> <41>\nendbfchar\n1 beginbfrange\n<0003> <0004> <0061>\nendbfrange"
+        self.assertEqual({1: "\U0001f600", 2: "A", 3: "a", 4: "b"}, glyph_text.read_map(data))
+
+    def test_a_failure_leaves_the_pdf_as_it_is(self):
+        damaged = self.pdf(self.shuffled)
+        with unittest.mock.patch("glyph_text.corrections", side_effect=ValueError), contextlib.redirect_stdout(io.StringIO()):
+            doc, report = glyph_text.mended(damaged)
+        self.assertIs(damaged, doc)
+        self.assertFalse(report.changed)
+
+    def test_a_good_pdf_is_left_alone(self):
+        good = self.pdf()
+        doc, report = glyph_text.mended(good)
+        self.assertIs(good, doc)
+        self.assertFalse(report.changed or report.unsure)
+
+    def test_word_and_excel_get_the_right_letters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "in.pdf")
+            self.pdf(self.shuffled).save(source)
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                pdf_to_docx.convert_pdf_to_docx(source, os.path.join(folder, "o.docx"))
+                pdf_to_xlsx.convert_pdf_to_xlsx(source, os.path.join(folder, "o.xlsx"))
+            word = " ".join(p.text for p in docx.Document(os.path.join(folder, "o.docx")).element.body.iter(qn("w:t")))
+            sheet = " ".join(str(cell.value) for row in openpyxl.load_workbook(os.path.join(folder, "o.xlsx")).active for cell in row)
+            for text in (word, sheet):
+                self.assertIn("Every tool is checked", " ".join(text.split()))
+            self.assertNotIn("NOTICE", said.getvalue())
+
+    def test_doubtful_words_get_a_colour_and_lose_their_signs(self):
+        def char(letter, x):
+            return {"c": letter, "bbox": (x, 0, x + 5, 10), "origin": (x, 8)}
+        text = "ab c" + marks.DOUBTFUL + "d" + marks.NOTHING
+        span = {"font": "F", "size": 10, "color": 0, "flags": 0, "bbox": (0, 0, 50, 10), "chars": [char(c, 5 * n) for n, c in enumerate(text)]}
+        blocks = [{"lines": [{"spans": [span], "bbox": (0, 0, 50, 10), "dir": (1, 0), "wmode": 0}]}]
+        writing_order.take_marks(blocks)
+        spans = blocks[0]["lines"][0]["spans"]
+        self.assertEqual("ab cd", "".join(c["c"] for part in spans for c in part["chars"]))
+        self.assertEqual([("ab ", 0), ("cd", 1)], [("".join(c["c"] for c in part["chars"]), part["color"]) for part in spans])
+
+    def test_the_table_knows_no_zawgyi(self):
+        font = glyph_text.TTFont("/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf")
+        shape = glyph_text.shape_of(font.getGlyphSet(), font.getBestCmap()[0x103a])
+        self.assertEqual(["\u103a"], list(glyph_text.choices_for(shape)))
+
+
 class WritingOrderTest(unittest.TestCase):
     def line(self, *glyphs, dir=(1, 0)):
         """A line as MuPDF reads it: (letter, left, right)."""
@@ -1134,6 +1331,18 @@ class WritingOrderTest(unittest.TestCase):
             ("\u062e", 20, 25), ("\u0627", 20, 20), ("\u0644", 10, 20), ("\u0644", 5, 10))))
         self.assertEqual("\u0628\u064e\u062a", self.read(self.line(("\u062a", 0, 5), ("\u064e", 7, 7), ("\u0628", 5, 10))))
 
+    def test_corrected_pdfs_of_the_converter_are_trusted(self):
+        for corrected in (False, True):
+            with tempfile.TemporaryDirectory() as folder, pymupdf.open() as doc:
+                doc.new_page().insert_htmlbox((50, 50, 500, 200), "\u05e9\u05dc\u05d5\u05dd")
+                doc.set_metadata({"producer": "ONLYOFFICE/10"})
+                if corrected:
+                    doc.xref_set_key(int(doc.xref_get_key(-1, "Info")[1].split()[0]), "PDFumiLetters", "(1)")
+                path = os.path.join(folder, "a.pdf")
+                doc.save(path)
+                with pymupdf.open(path) as made:
+                    self.assertEqual(None if corrected else "letters", writing_order.problem_of(made, made.pages()))
+
     def test_persian_and_urdu_letters_that_a_mac_writes_as_arabic(self):
         self.assertEqual("\u06af\u0647 \u06f1\u06f4", self.read(self.drawn("\u0661\u06f4 \u06be\u06af")))
         self.assertEqual("\u06c1\u06d2", self.read(self.drawn("\u06d2\u0647")))
@@ -1155,6 +1364,31 @@ class WritingOrderTest(unittest.TestCase):
         right = "\u1000\u103c\u1031\u1038 \u1014\u1031"
         self.assertEqual(right, self.read(self.drawn(right)))
 
+    def test_zawgyi_becomes_unicode(self):
+        old = "\u103b\u1019\u1014\u1039\u1019\u102c\u108f\u102d\u102f\u1004\u1039\u1004\u1036 \u1031\u1000\u103a\u1038\u1007\u1030\u1038 \u1044\u104b PDF"
+        new = "\u1019\u103c\u1014\u103a\u1019\u102c\u1014\u102d\u102f\u1004\u103a\u1004\u1036 \u1000\u103b\u1031\u1038\u1007\u1030\u1038 \u1044\u104b PDF"
+        self.assertTrue(zawgyi.is_old(old))
+        self.assertFalse(zawgyi.is_old(new))
+        self.assertEqual(new, "".join(text for _, text in zawgyi.to_unicode(old)))
+        self.assertEqual("\u104e\u1004\u103a\u1038\u104f", "".join(text for _, text in zawgyi.to_unicode("\u104e\u1004\u1039\u1038\u104f")))
+        # Shan, Mon and Karen use letters of their own that Zawgyi took for other signs
+        for other in ("\u1019\u102d\u1030\u1004\u103a\u1038\u1010\u1086\u1038 \u1015\u1035\u107c\u103a", "\u1018\u102c\u101e\u102c\u1019\u1014\u103a \u100d\u102f\u105a\u103a", "\u1015\u103e\u1064\u1000\u100a\u102e\u1016\u102d"):
+            self.assertFalse(zawgyi.is_old(other))
+
+    def test_short_unicode_with_a_misplaced_sign_is_not_zawgyi(self):
+        self.assertIsNot(True, zawgyi.is_old("\u1000\u102f\u1014\u103a\u1015\u1005\u1039\u1005\u100a\u103a\u1038\u1005\u1039\u102c\u101b\u1004\u103a\u1038"))
+
+    def test_only_fonts_with_zawgyi_are_changed(self):
+        blocks = self.drawn("\u1031\u1000\u102c\u1004\u1039\u1038")
+        span = blocks[0]["lines"][0]["spans"][0]
+        other = {**span, "font": "Unicode", "chars": [dict(char) for char in span["chars"]]}
+        span["font"] = "ZawgyiOne"
+        line = {**blocks[0]["lines"][0], "spans": [span, other]}
+        zawgyi.mend_line(line, {"ZawgyiOne"})
+        self.assertEqual(["\u1000\u1031\u102c\u1004\u103a\u1038", "\u1031\u1000\u102c\u1004\u1039\u1038"],
+                         ["".join(char["c"] for char in part["chars"]) for part in line["spans"]])
+        self.assertEqual([zawgyi.NEW_FONT, "Unicode"], [part["font"] for part in line["spans"]])
+
     def test_text_that_cannot_be_trusted(self):
         unicode = "\u1019\u103c\u1014\u103a\u1019\u102c\u1014\u102d\u102f\u1004\u103a\u1004\u1036\u104f \u1019\u103c\u102d\u102f\u1037\u1010\u1031\u102c\u103a"
         zawgyi = "\u103b\u1019\u1014\u1039\u1019\u102c\u108f\u102d\u102f\u1004\u1039\u1004\u1036\u104f \u107f\u1019\u102d\u1033\u1095\u1031\u1010\u102c\u1039"
@@ -1172,7 +1406,7 @@ class WritingOrderTest(unittest.TestCase):
                 return twice if kind == "text" else {"blocks": blocks}
 
         blocks = self.drawn((word + " ") * 8)
-        doc = unittest.mock.Mock(metadata={"producer": "Skia/PDF"})
+        doc = unittest.mock.Mock(metadata={"producer": "Skia/PDF"}, zawgyi_fonts=set())
         with unittest.mock.patch.object(writing_order, "mend"):
             self.assertEqual("letters", writing_order.problem(Page().get_text()))
             self.assertIsNone(writing_order.problem_of(doc, [Page()]))

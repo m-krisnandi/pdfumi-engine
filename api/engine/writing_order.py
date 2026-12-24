@@ -4,11 +4,16 @@ import unicodedata
 
 import pymupdf
 
+import zawgyi
+from marks import DOUBTFUL, NOTHING
+
 RTL = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
 FORMS = re.compile(r"[\ufb1d-\ufdf9\ufdfc\ufe70-\ufefc]")
 BURMESE = re.compile(r"[\u1000-\u109f\ua9e0-\ua9fe\uaa60-\uaa7f]")
 # Texts further apart than this, as a share of the size, belong to different columns
 WIDE_GAP = 1.6
+DOUBTFUL_COLORS = set()  # Of the words that `take_marks` found
+TEXT_ONLY = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 OPEN, CLOSE = "([{<«", ")]}>»"
 SHADDA = "\u0651"
 # Letters and digits of Arabic, Persian and Urdu that look the same in some place of a word. A font names only one of them.
@@ -59,7 +64,11 @@ def text_of(blocks):
 def mend(blocks, page=None, flags=0):
     """Changes the lines of a page from `get_text("rawdict")`. Lines in other scripts stay as they are."""
     text = text_of(blocks)
+    if NOTHING in text or DOUBTFUL in text:
+        take_marks(blocks)
     if BURMESE.search(text):
+        if page is not None:
+            zawgyi.mend(blocks, page)
         mend_burmese(blocks)
     if RTL.search(text):
         glyphs = []
@@ -69,6 +78,28 @@ def mend(blocks, page=None, flags=0):
             glyphs = page.get_text("rawdict", flags=flags)["blocks"]
         mend_rtl(blocks, glyphs)
     return blocks
+
+
+def take_marks(blocks):
+    """Leaves out the signs of `marks`, and gives doubtful words a colour of their own that nobody sees."""
+    for block in blocks:
+        for line in block.get("lines", []):
+            chars, doubtful = letters(line), set()
+            for place, (char, _) in enumerate(chars):
+                if char["c"] == DOUBTFUL:
+                    start = end = place
+                    while start and not chars[start - 1][0]["c"].isspace():
+                        start -= 1
+                    while end < len(chars) and not chars[end][0]["c"].isspace():
+                        end += 1
+                    doubtful |= set(range(start, end))
+            other = {id(span): {**span, "color": span["color"] ^ 1} for span in line["spans"]}
+            DOUBTFUL_COLORS.update(other[id(span)]["color"] for place, (_, span) in enumerate(chars) if place in doubtful)
+            kept = [(char, other[id(span)] if place in doubtful else span) for place, (char, span) in enumerate(chars)
+                    if char["c"] not in (NOTHING, DOUBTFUL)]
+            line.update(rebuilt(line, kept))
+        if "lines" in block:
+            block["lines"] = [line for line in block["lines"] if line["spans"]]
 
 
 def letters(line):
@@ -408,21 +439,35 @@ def problem(text):
     return None
 
 
-def problem_of(doc, pages):
-    """The first problem with the text of these pages, see `problem`."""
+def has_right_letters(doc):
+    """Whether converter/pdf_letters.py of this site corrected the letters of this PDF."""
+    kind, info = doc.xref_get_key(-1, "Info")
+    return kind == "xref" and doc.xref_get_key(int(info.split()[0]), "PDFumiLetters")[0] != "null"
+
+
+def problem_of(doc, pages, mended=False):
+    """The worst problem with the text of these pages, see `problem`. "converted" stands for Zawgyi that becomes Unicode."""
+    converted = False
     # This program numbers the letters of a word backwards, for each script that it has to shape
-    backwards = (doc.metadata or {}).get("producer", "").startswith("ONLYOFFICE")
+    backwards = (not mended and (doc.metadata or {}).get("producer", "").startswith("ONLYOFFICE")
+                 and not has_right_letters(doc))
     for page in pages:
         text = page.get_text()
+        if BURMESE.search(text) and zawgyi.can_convert() and zawgyi.fonts_of(doc):
+            blocks = page.get_text("rawdict", flags=TEXT_ONLY)["blocks"]
+            before = text_of(blocks)
+            zawgyi.mend(blocks, page)
+            text = text_of(blocks)
+            converted = converted or text != before
         found = "letters" if backwards and (RTL.search(text) or BURMESE.search(text)) else problem(text)
         if found == "letters" and not backwards and BURMESE.search(text):
             # Signs that MuPDF gives twice look like a fault too, until they are mended
-            blocks = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
-            mend(blocks, page, pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+            blocks = page.get_text("rawdict", flags=TEXT_ONLY)["blocks"]
+            mend(blocks, page, TEXT_ONLY)
             found = problem(text_of(blocks))
         if found:
             return found
-    return None
+    return "converted" if converted else None
 
 
 # Burmese

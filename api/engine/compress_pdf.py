@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pymupdf
 
+import fit_pdf
+
 def find_bin(name):
     # Check standard paths
     for p in [f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"]:
@@ -26,10 +28,6 @@ def compress_in_place(input_path, output_path, level):
     with pymupdf.open(input_path) as doc:
         doc.rewrite_images(dpi_threshold=dpi + 10, dpi_target=dpi, quality=quality)
         doc.save(output_path, garbage=3, deflate=True, use_objstms=1)
-
-# (dots per inch, JPEG loss), sharpest first. Below the last step small print
-# on a scan can no longer be read
-STEPS_TO_TARGET = [(150, 0.9), (130, 1.2), (115, 1.6), (100, 2.0), (90, 2.4)]
 
 def shrink_pictures(gs, input_path, output_path, dpi, loss, mono_dpi=200):
     """Draw the file again with every picture at one resolution and JPEG strength.
@@ -80,40 +78,29 @@ def run_ghostscript(gs, input_path, output_path, dpi, loss, mono_dpi, extra=()):
         "-f", input_path,
     ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
 
-def compress_to_target(input_path, output_path, target_bytes):
-    """Make the file fit, losing no more picture quality than that takes.
+def compress_to_target(input_path, output_path, target_kb, with_sharper=False):
+    """Make the file fit, losing no more than that takes.
 
-    When even the last step is too big, the smallest result is returned.
+    With with_sharper, a result that lost much follows a larger and sharper one in the same file.
     """
     compress_pdf(input_path, output_path)
-    gs = find_bin("gs")
-    if os.path.getsize(output_path) <= target_bytes:
-        return
-    if is_form_or_long(input_path) or not gs:
-        compress_pdf(input_path, output_path, "strong")
-        return
-    with pymupdf.open(input_path) as doc:
-        pages = len(doc)
-    attempt = output_path + ".step.tmp"
-    packed = output_path + ".packed.tmp"
+    with pymupdf.open(input_path) as before, pymupdf.open(output_path) as after:
+        # Ghostscript reports success even when it drops pages it cannot read
+        whole = len(before) == len(after)
+    if not whole:
+        compress_in_place(input_path, output_path, "basic")
+    with open(output_path, "rb") as file:
+        basic = file.read()
     try:
-        for dpi, loss in STEPS_TO_TARGET:
-            shrink_pictures(gs, input_path, attempt, dpi, loss)
-            with pymupdf.open(attempt) as doc:
-                # Ghostscript reports success even when it drops pages it cannot read
-                if len(doc) != pages:
-                    return
-                doc.save(packed, garbage=4, deflate=True, use_objstms=1)
-            if os.path.getsize(packed) < os.path.getsize(output_path):
-                shutil.copyfile(packed, output_path)
-            if os.path.getsize(output_path) <= target_bytes:
-                return
-    except subprocess.CalledProcessError:
-        return  # the ordinary compression above is still a good result
-    finally:
-        for path in (attempt, packed):
-            if os.path.exists(path):
-                os.remove(path)
+        result, how, sharper = fit_pdf.fit(basic, fit_pdf.limit_of(target_kb))
+    except Exception as ex:
+        print(f"[WARNING] The target was not tried: {ex}")
+        result, how, sharper = basic, fit_pdf.OVER, None
+    if not with_sharper:
+        sharper = None
+    with open(output_path, "wb") as file:
+        file.write((sharper or b"") + result)
+    print(f"NOTICE: fit={how} sharper={len(sharper or b'')}")
 
 def compress_both_ways(input_path, output_path):
     """Write the basic result followed by the strong one, and say where the second one starts."""
@@ -196,7 +183,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.target_kb:
-        compress_to_target(args.input, args.output, args.target_kb * 1024)
+        compress_to_target(args.input, args.output, args.target_kb, args.level == "both")
     elif args.level == "both":
         compress_both_ways(args.input, args.output)
     else:

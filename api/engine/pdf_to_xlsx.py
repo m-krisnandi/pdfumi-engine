@@ -22,10 +22,12 @@ from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.properties import PageSetupProperties
 
 import formulas
+import glyph_text
 import page_content
 import scan_content
 import scan_to_page
 import table_layout
+import zawgyi
 from cell_values import day_comes_first, decimal_separator, parse_date, parse_number
 from table_layout import Table, Text, continues
 from upright import make_upright
@@ -802,6 +804,7 @@ def save(wb, path, results):
 def convert_pdf_to_xlsx(input_path, output_path):
     words, pages = Words(), []
     with pymupdf.open(input_path) as doc:
+        doc, letters = glyph_text.mended(doc)
         make_upright(doc)
         scans = scan_content.read_scans(doc, scan_to_page.read_for_sheet)
         zoom = page_content.enlargement(doc) if len(scans) < len(doc) else scan_enlargement(scans)
@@ -809,6 +812,7 @@ def convert_pdf_to_xlsx(input_path, output_path):
             pages.append(scan_page(page, scans[number], words, zoom) if number in scans else read_page(page, words, zoom))
             if number % 20 == 19:
                 pymupdf.TOOLS.store_shrink(100)
+        converted = zawgyi.can_convert() and zawgyi.fonts_of(doc)
     if not any(page.elements for page in pages):
         if scans:
             raise UserError(
@@ -827,6 +831,8 @@ def convert_pdf_to_xlsx(input_path, output_path):
         results.append(writer.formulas)
         first = last + 1
     save(wb, output_path, results)
+    if letters.unsure or converted:
+        print(f"NOTICE: text={'letters' if letters.unsure else 'converted'}")
     if scans:
         unread = sum(scan is None for scan in scans.values())
         print(f"NOTICE: scanned={len(scans)} unread={unread} doubtful={values.doubts}")

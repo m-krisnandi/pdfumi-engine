@@ -738,11 +738,11 @@ def again_as_lines(gray, lines, folder):
     return result
 
 
-def run_list(names, languages, mode, folder, *more):
+def run_list(names, languages, mode, folder, *more, list_name="list.txt"):
     """The lines that Tesseract finds in each of these pictures, which it reads in one run."""
-    with open(os.path.join(folder, "list.txt"), "w") as file:
+    with open(os.path.join(folder, list_name), "w") as file:
         file.write("\n".join(names))
-    text = tesseract(["list.txt", "-", "--dpi", str(DPI), "--psm", mode, "-l", languages, *more, "hocr"], folder)
+    text = tesseract([list_name, "-", "--dpi", str(DPI), "--psm", mode, "-l", languages, *more, "hocr"], folder)
     pages = re.split(r"<div class='ocr_page'", text)[1:]
     return [parse_hocr(page) for page in pages]
 

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import old_sheet
 import old_word
+import pdf_letters
 import sheet_pages
 import slides
 import word_pages
@@ -88,6 +89,7 @@ def convert(source: Path, work: Path):
         print("added the last paragraph to a .doc", flush=True)
         code = run_x2t(source, output, temp, work)
     if code == 0 and output.is_file() and output.stat().st_size:
+        pdf_letters.correct(output)
         word_pages.finish(output, turned)
         return output
     print(f"x2t {source.suffix} {source.stat().st_size} bytes: {code}", flush=True)

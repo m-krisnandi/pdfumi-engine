@@ -12,6 +12,7 @@ from pdf2docx.font.Fonts import Fonts
 from pdf2docx.page.RawPageFactory import RawPageFactory
 from pdf2docx.page.RawPageFitz import RawPageFitz
 
+import glyph_text
 import rtl_page
 import scan_content
 import scan_to_page
@@ -289,7 +290,10 @@ def highlight(document, colors):
 
 def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     with pymupdf.open(input_path) as doc:
-        problem = writing_order.problem_of(doc, doc.pages(start_page, end_page))
+        doc, letters = glyph_text.mended(doc)
+        problem = writing_order.problem_of(doc, doc.pages(start_page, end_page), letters.changed)
+        if letters.unsure:
+            problem = "letters"
         scans, doubtful = scan_content.read_scans(doc, scan_to_page.read, searchable=True), Counter()
         for number, scan in scans.items():
             if scan:
@@ -329,7 +333,7 @@ def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     flatten_section_ends(document)
     leave_room_below(document)
     shade_light_texts(document, fills)
-    highlight(document, doubtful)
+    highlight(document, [*doubtful, *writing_order.DOUBTFUL_COLORS])
     tidy(document)
     document.save(output_path)
     if problem:

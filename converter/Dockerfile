@@ -19,6 +19,16 @@ RUN apt-get update \
 COPY word_fonts.py /app/word_fonts.py
 RUN python3 /app/word_fonts.py /fonts /usr/share/fonts
 
+# Which letters the glyphs of the Hebrew, Arabic and Burmese fonts stand for. The same fonts as in the last stage.
+FROM fonts AS letters
+RUN apt-get update \
+	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+		fonts-liberation fonts-dejavu-core fonts-crosextra-carlito fonts-crosextra-caladea \
+		fonts-opensymbol fonts-symbola fonts-noto-core \
+	&& rm -rf /var/lib/apt/lists/*
+COPY pdf_update.py pdf_letters.py letter_tables.py /app/
+RUN python3 /app/letter_tables.py /usr/share/fonts /letters
+
 FROM ubuntu:22.04
 RUN apt-get update \
 	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -54,7 +64,9 @@ RUN mkdir -p $D/core-fonts /tmp/a /tmp/b \
 		--allfonts-web=/tmp/web.js --images=/tmp/a --output-web=/tmp/b \
 	&& python3 /app/japanese_fonts.py $D/server/FileConverter/bin/AllFonts.js \
 	&& rm -rf /tmp/*
-COPY server.py old_word.py old_sheet.py sheet_pages.py tall_rows.py word_pages.py slides.py /app/
+COPY --from=letters /letters/ /app/letters/
+COPY server.py old_word.py old_sheet.py sheet_pages.py tall_rows.py word_pages.py slides.py \
+	rtl_tables.py pdf_letters.py pdf_update.py /app/
 USER office
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["python3", "/app/server.py", "ping"]
 CMD ["python3", "-u", "/app/server.py"]
