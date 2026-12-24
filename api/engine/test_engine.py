@@ -848,9 +848,86 @@ class TestNativeEngine(unittest.TestCase):
         self.assertEqual(sum(len(sheet._images) for sheet in self.book), 1)
         self.assertIn("scanned=2 unread=1", said)
 
+    def _scanned_letter(self):
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((60, 80), "Service Agreement", fontsize=18, fontname="hebo")
+        body = ("The supplier delivers the finished website to the client before the end of April,",
+                "and the client pays the first half in advance. Both parties keep a signed copy.")
+        for row in range(6):
+            for n, line in enumerate(body):
+                page.insert_text((60, 120 + row * 44 + n * 14), line, fontsize=10, fontname="helv")
+        for y in (420, 440, 460):
+            page.draw_line((60, y), (400, y), width=0.8)
+        for x in (60, 250, 400):
+            page.draw_line((x, 420), (x, 460), width=0.8)
+        for x, y, text in ((66, 434, "Item"), (256, 434, "Total"), (66, 454, "Design work"), (256, 454, "1,200.00")):
+            page.insert_text((x, y), text, fontsize=10, fontname="helv")
+        photo = io.BytesIO()
+        Image.effect_noise((300, 200), 90).convert("RGB").resize((600, 400)).save(photo, "PNG")
+        page.insert_image((60, 520, 210, 620), stream=photo.getvalue())
+        picture = page.get_pixmap(dpi=200).tobytes("jpg")
+        scan = fitz.open()
+        paper = scan.new_page(width=595, height=842)
+        paper.insert_image(paper.rect, stream=picture)
+        return scan
+
+    def test_scan_becomes_an_editable_word_document(self):
+        source, target = (os.path.join(self.temp_dir.name, name) for name in ("letter.pdf", "letter.docx"))
+        self._scanned_letter().save(source)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            pdf_to_docx.convert_pdf_to_docx(source, target)
+        self.assertIn("scanned=1 unread=0", said.getvalue())
+        document = docx.Document(target)
+        title = next(p for p in document.paragraphs if p.text.strip() == "Service Agreement")
+        self.assertTrue(all(run.bold for run in title.runs if run.text.strip()))
+        self.assertAlmostEqual(title.runs[0].font.size.pt, 18, delta=1)
+        text = " ".join(" ".join(p.text for p in document.paragraphs).split())
+        self.assertIn("delivers the finished website to the client before the end of April, and the client pays", text)
+        cells = [[cell.text.strip() for cell in row.cells] for table in document.tables for row in table.rows]
+        self.assertIn(["Design work", "1,200.00"], cells)
+        self.assertEqual(len(document.element.body.findall(".//" + docx.oxml.ns.qn("a:blip"))), 1)
+        fonts = {f.get(docx.oxml.ns.qn("w:ascii")) for f in document.element.body.iter(docx.oxml.ns.qn("w:rFonts"))}
+        self.assertEqual(fonts, {"Arial"})
+
+    def test_scan_keeps_its_photo_in_excel(self):
+        self._convert(self._scanned_letter())
+        self.assertEqual(sum(len(sheet._images) for sheet in self.book), 1)
+
+    def test_searchable_scan_becomes_editable_in_word(self):
+        scan = self._scanned_letter()
+        scan[0].insert_text((60, 80), "Service Agreement between both parties", fontsize=18, render_mode=3)
+        source, target = (os.path.join(self.temp_dir.name, n) for n in ("searchable.pdf", "searchable.docx"))
+        scan.save(source)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pdf_to_docx.convert_pdf_to_docx(source, target)
+        text = "\n".join(p.text for p in docx.Document(target).paragraphs)
+        self.assertIn("The supplier delivers the finished website", text)
+        self.assertEqual(text.count("Service Agreement"), 1)
+
+    def test_picture_page_stays_a_picture_in_word(self):
+        source, target = (os.path.join(self.temp_dir.name, name) for name in ("photo.pdf", "photo.docx"))
+        photo = io.BytesIO()
+        Image.effect_noise((400, 560), 60).save(photo, "PNG")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_image(page.rect, stream=photo.getvalue())
+            doc.save(source)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            pdf_to_docx.convert_pdf_to_docx(source, target)
+        self.assertIn("scanned=1 unread=1", said.getvalue())
+        self.assertTrue(docx.Document(target).element.body.findall(".//" + docx.oxml.ns.qn("a:blip")))
+
+    def test_words_that_two_readings_disagree_on_lose_trust(self):
+        line = lambda *words: (0, 0, 9, 9, 9, 9, [(0, 1, 0, 1, word, 90) for word in words])
+        marked = scan_content.mark_differences([line("第1", "奈", "甲は")], [line("第1", "条", "甲は")])
+        self.assertEqual([word[5] >= scan_content.SURE for word in marked[0][6]], [True, False, True])
+
     def test_too_many_scans_and_unreadable_ones(self):
         many = fitz.open()
-        for _ in range(pdf_to_xlsx.MAX_SCANNED + 1):
+        for _ in range(scan_content.MAX_SCANNED + 1):
             many.insert_pdf(self._scan(self.STOCK, dpi=72))
         with self.assertRaisesRegex(UserError, "paling banyak"):
             self._convert(many)
@@ -966,6 +1043,51 @@ class TestNativeEngine(unittest.TestCase):
         doc = fitz.open("pdf", doc.tobytes())
         self.assertIn("Page 1", doc[0].get_text())
         self.assertEqual(len(doc[0].get_images()), 1)
+
+    def test_scan_lying_on_its_side_is_turned_and_read(self):
+        for turn in (90, 180, 270):
+            with self.subTest(turn=turn):
+                doc = self.scan_of(self.SENTENCES * 2, rotation=turn)
+                doc[0].set_rotation(0)
+                ocr_pdf.add_text_layer(doc, "ind+eng")
+                page = fitz.open("pdf", doc.tobytes())[0]
+                for sentence in self.SENTENCES:
+                    self.assertIn(sentence, page.get_text())
+                self.assertGreater(page.rect.width, page.rect.height)
+
+    def test_photo_with_a_shadow_is_read(self):
+        doc = self.scan_of(self.SENTENCES)
+        picture = Image.open(io.BytesIO(doc[0].get_pixmap(dpi=200).tobytes("png"))).convert("L")
+        light = np.linspace(0.45, 1, picture.width)[None, :] * np.linspace(1, 0.75, picture.height)[:, None]
+        noise = np.random.default_rng(1).normal(0, 10, light.shape)
+        stream = io.BytesIO()
+        Image.fromarray(np.clip(np.asarray(picture) * light + noise, 0, 255).astype(np.uint8)).save(stream, "JPEG", quality=50)
+        photo = fitz.open()
+        photo.new_page(width=600, height=360).insert_image((0, 0, 600, 360), stream=stream.getvalue())
+        ocr_pdf.add_text_layer(photo, "ind+eng")
+        for sentence in self.SENTENCES:
+            self.assertIn(sentence, photo[0].get_text())
+
+    def test_stamp_of_the_scanner_does_not_stop_the_reading(self):
+        stamp = "Scanned by Office Copier model 4400 on 2026-12-01 10:22 page 1 of 1. Confidential, do not distribute outside."
+        doc = self.scan_of(self.SENTENCES)
+        doc[0].insert_text((20, 14), stamp, fontsize=7)
+        self.assertEqual(ocr_pdf.add_text_layer(doc, "ind+eng")[0], 1)
+        text = fitz.open("pdf", doc.tobytes())[0].get_text()
+        self.assertIn(self.SENTENCES[0], text)
+        self.assertEqual(text.count("Copier"), 1)
+        # Its own result needs nothing more
+        self.assertEqual(ocr_pdf.add_text_layer(doc, "ind+eng"), (0, 0))
+
+    def test_ocr_says_why_it_gives_no_file(self):
+        digital, empty = fitz.open(), self.scan_of([])
+        digital.new_page().insert_text((50, 60), "This page has real text. " * 3 + "\nMore of it follows. " * 4)
+        for doc, code in ((digital, "already_searchable"), (empty, "scan_unreadable")):
+            path = os.path.join(self.temp_dir.name, code + ".pdf")
+            doc.save(path)
+            with self.assertRaises(UserError) as problem:
+                ocr_pdf.ocr_pdf(path, path + ".out")
+            self.assertEqual(problem.exception.code, code)
 
     def test_japanese_scan_text_has_no_false_spaces(self):
         sentences = ("来週の火曜日に避難訓練を行います", "机の下に入って頭を守ってください")

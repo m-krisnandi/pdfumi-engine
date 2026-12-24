@@ -2,8 +2,6 @@ import argparse
 import datetime
 import io
 import re
-import subprocess
-import time
 import unicodedata
 import zipfile
 from bisect import bisect_right
@@ -26,6 +24,7 @@ from openpyxl.worksheet.properties import PageSetupProperties
 import formulas
 import page_content
 import scan_content
+import scan_to_page
 import table_layout
 from cell_values import day_comes_first, decimal_separator, parse_date, parse_number
 from table_layout import Table, Text, continues
@@ -51,8 +50,6 @@ PADDING = 5  # In points, left and right together
 PIXELS = 96 / 72
 EMU = 12700
 
-MAX_SCANNED = 10
-SCAN_SECONDS = 60  # After this no further page is read, because the API stops the whole conversion later
 MAX_NOTES = 1000
 CHECK = "Teks dari scan, mohon diperiksa.\nRead from a scan, please check."
 
@@ -762,27 +759,6 @@ def read_page(page, words, zoom):
     return Page(table_layout.page_layout(pieces, across, down, fills), pictures, page.rect * zoom, zoom)
 
 
-def read_scans(doc):
-    """
-    {page number: what was read, or None for a picture that cannot be read} for the scanned pages of the document.
-    """
-    numbers = [number for number, page in enumerate(doc) if scan_content.is_scan(page)]
-    if len(numbers) > MAX_SCANNED:
-        raise UserError(
-            f"PDF ini punya {len(numbers)} halaman hasil scan. Sekali konversi bisa membaca paling banyak {MAX_SCANNED} "
-            "halaman scan, jadi pisahkan dulu PDF-nya.")
-    scans, end = {}, time.monotonic() + SCAN_SECONDS
-    for number in numbers:
-        if time.monotonic() > end:
-            raise UserError(
-                f"Membaca halaman scan di PDF ini terlalu lama. Pisahkan dulu PDF-nya, misalnya per {max(len(scans) // 2, 1)} "
-                "halaman, lalu konversi per bagian.")
-        try:
-            scans[number] = scan_content.read_page(doc[number])
-        except (scan_content.Unreadable, subprocess.TimeoutExpired):
-            scans[number] = None
-    return scans
-
 def scan_enlargement(scans):
     """Like `page_content.enlargement`, for scans of sheets that were printed very small."""
     sizes = sorted(p.size for scan in scans.values() if scan for p in scan.pieces for _ in p.chars)
@@ -800,7 +776,7 @@ def scan_page(page, scan, words, zoom):
     scan = scan.enlarged(zoom)
     words.add(scan.pieces)
     across = page_content.underline(scan.pieces, scan.across)
-    return Page(table_layout.page_layout(scan.pieces, across, scan.down, scan.fills), [], scan.rect, zoom)
+    return Page(table_layout.page_layout(scan.pieces, across, scan.down, scan.fills), scan.pictures, scan.rect, zoom)
 
 def save(wb, path, results):
     """
@@ -827,7 +803,7 @@ def convert_pdf_to_xlsx(input_path, output_path):
     words, pages = Words(), []
     with pymupdf.open(input_path) as doc:
         make_upright(doc)
-        scans = read_scans(doc)
+        scans = scan_content.read_scans(doc, scan_to_page.read_for_sheet)
         zoom = page_content.enlargement(doc) if len(scans) < len(doc) else scan_enlargement(scans)
         for number, page in enumerate(doc):
             pages.append(scan_page(page, scans[number], words, zoom) if number in scans else read_page(page, words, zoom))
@@ -836,8 +812,8 @@ def convert_pdf_to_xlsx(input_path, output_path):
     if not any(page.elements for page in pages):
         if scans:
             raise UserError(
-                "Tulisan di hasil scan ini tidak terbaca. Pindai ulang dengan 300 dpi, tegak dan cukup terang, lalu coba lagi.")
-        raise UserError("PDF ini hanya berisi gambar, jadi tidak ada teks yang bisa dipindahkan ke Excel.")
+                "scan_unreadable", "Tulisan di hasil scan ini tidak terbaca. Pindai ulang dengan 300 dpi, tegak dan cukup terang, lalu coba lagi.")
+        raise UserError("only_pictures", "PDF ini hanya berisi gambar, jadi tidak ada teks yang bisa dipindahkan ke Excel.")
     values = Values(words, pages)
     footer = take_page_numbers(pages)
     first = 1

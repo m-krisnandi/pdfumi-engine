@@ -19,7 +19,8 @@ def open_upright(path, number):
         im = Image.open(path)
         im.load()
     except Exception as e:
-        raise UserError(f"Gambar nomor {number} rusak atau formatnya tidak didukung.") from e
+        raise UserError(
+            "picture_unreadable", f"Gambar nomor {number} rusak atau formatnya tidak didukung.", number=number) from e
     return im, ImageOps.exif_transpose(im)
 
 def picture_bytes(path, number):

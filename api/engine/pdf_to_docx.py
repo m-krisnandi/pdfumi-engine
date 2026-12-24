@@ -1,5 +1,6 @@
 import argparse
 import os
+from collections import Counter
 
 import docx
 import pymupdf
@@ -10,11 +11,14 @@ from pdf2docx.font.Fonts import Fonts
 from pdf2docx.page.RawPageFactory import RawPageFactory
 from pdf2docx.page.RawPageFitz import RawPageFitz
 
+import scan_content
+import scan_to_page
 from fixed_page import (
     Writer, family, pages_with_fixed_place, without_doubled_signs, without_tag, write_fixed_page,
 )
 from long_docx import Pages
 from upright import make_upright
+from user_error import run
 
 # Marks a space that is not in the PDF, but follows from the gap between two words
 SYNTHETIC = 512
@@ -214,6 +218,9 @@ def shade_light_texts(document, fills):
 
 # The order that the standard gives, which pdf2docx does not always keep
 ORDER = {
+    "rPr": "rStyle rFonts b bCs i iCs caps smallCaps strike dstrike outline shadow emboss imprint noProof snapToGrid vanish "
+    "webHidden color spacing w kern position sz szCs highlight u effect bdr shd fitText vertAlign rtl cs em lang eastAsianLayout "
+    "specVanish oMath",
     "pPr": "pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs "
     "suppressAutoHyphens kinsoku wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd "
     "snapToGrid spacing ind contextualSpacing mirrorIndents suppressOverlap jc textDirection textAlignment "
@@ -251,8 +258,25 @@ def tidy(document):
                 element.set(key, value[1:])
 
 
+def highlight(document, colors):
+    """Mark the words that `scan_to_page` gave a colour of their own, and give them the colour of the text beside them."""
+    marked = {"%06X" % color: "%06X" % (color ^ 1) for color in colors}
+    for color in document.element.body.iter(qn("w:color")) if marked else ():
+        value = (color.get(qn("w:val")) or "").lstrip("#").upper()
+        if value in marked and color.getparent().tag == qn("w:rPr"):
+            light = sum(bytes.fromhex(marked[value])) > 3 * 140  # Not readable on yellow
+            color.set(qn("w:val"), "000000" if light else marked[value])
+            mark = OxmlElement("w:highlight")
+            mark.set(qn("w:val"), "yellow")
+            color.getparent().append(mark)
+
+
 def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     with pymupdf.open(input_path) as doc:
+        scans, doubtful = scan_content.read_scans(doc, scan_to_page.read, searchable=True), Counter()
+        for number, scan in scans.items():
+            if scan:
+                doubtful += scan_to_page.write(doc, number, scan)
         fixed = pages_with_fixed_place(doc.pages(start_page, end_page))
         flowing = [number for number in range(*slice(start_page, end_page).indices(len(doc))) if number not in fixed]
         # pdf2docx misplaces shapes on rotated pages, and silently drops text that runs
@@ -283,11 +307,15 @@ def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     flatten_section_ends(document)
     leave_room_below(document)
     shade_light_texts(document, fills)
+    highlight(document, doubtful)
     tidy(document)
     document.save(output_path)
+    if scans:
+        unread = sum(scan is None for scan in scans.values())
+        print(f"NOTICE: scanned={len(scans)} unread={unread} doubtful={doubtful.total()}")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description="Smallpdf-grade PDF to Word (True Editable DOCX)")
     parser.add_argument("input", help="Path to input PDF")
     parser.add_argument("output", help="Path to output DOCX")
@@ -295,3 +323,7 @@ if __name__ == "__main__":
 
     convert_pdf_to_docx(args.input, args.output)
     print("SUCCESS")
+
+
+if __name__ == "__main__":
+    run(main)

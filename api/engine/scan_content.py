@@ -6,14 +6,19 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from html import unescape
 
 import cv2
 import numpy as np
 import pymupdf
 
-from page_content import Fill, Line, Piece, Style, split_at_gaps
+from page_content import Fill, Line, Picture, Piece, Style, split_at_gaps
+from user_error import UserError
 
 DPI = 300
 PT = 72 / DPI  # Points in a pixel
@@ -24,7 +29,9 @@ FEW_LETTERS = 25
 SURE, GUESS = 75, 30
 READABLE = 58
 MAX_SKEW = 6
-SECONDS = 25
+SECONDS = 32
+MAX_SCANNED = 10
+ALL_SECONDS = 80  # After this no further page is read, because the API stops the whole conversion later
 MARGIN = 14
 UNREAD = "[?]"
 WIDE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]")
@@ -32,14 +39,19 @@ NUMBER_LIKE = re.compile(r"^[(\-]?(Rp\.?)?[\dOoIl|SB.,:/%-]*\)?$")
 LOOKALIKES = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8"})
 LATIN, JAPANESE = "eng+ind", "jpn+eng"
 
+AT_ONCE = 2
+# Tesseract reads two pages at once, but only one page at a time is a large picture in memory
+WORK = threading.Lock()
+
 
 class Unreadable(Exception):
     """The picture is too poor to read."""
 
 
 class Scan:
-    def __init__(self, pieces, across, down, fills, rect):
+    def __init__(self, pieces, across, down, fills, rect, pictures=()):
         self.pieces, self.across, self.down, self.fills, self.rect = pieces, across, down, fills, rect
+        self.pictures = pictures
 
     def enlarged(self, zoom):
         """The same page with everything larger."""
@@ -50,16 +62,56 @@ class Scan:
         across, down = ([l._replace(at=l.at * zoom, start=l.start * zoom, end=l.end * zoom) for l in lines]
                         for lines in (self.across, self.down))
         fills = [Fill(*(v * zoom for v in f[:4]), f.color) for f in self.fills]
-        return Scan(pieces, across, down, fills, self.rect * zoom)
+        pictures = [Picture(*(v * zoom for v in p[:4]), p.data) for p in self.pictures]
+        return Scan(pieces, across, down, fills, self.rect * zoom, pictures)
 
 
-def is_scan(page):
-    """Whether the page is one large picture with no text, or hardly any, on it."""
-    if len(re.sub(r"\s", "", page.get_text())) > FEW_LETTERS:
+INVISIBLE = 3  # How PDF calls text that is not drawn
+
+
+def is_scan(page, searchable=False):
+    """
+    Whether the page is one large picture with no text, or hardly any, on it. With `searchable`, a scan that got a layer
+    of invisible text is one too.
+    """
+    text = "".join(chr(c[0]) for span in page.get_texttrace() if span["type"] != INVISIBLE for c in span["chars"]) \
+        if searchable else page.get_text()
+    if len(re.sub(r"\s", "", text)) > FEW_LETTERS:
         return False
     area = page.rect.width * page.rect.height
     covered = sum(abs(pymupdf.Rect(i["bbox"]) & page.rect) for i in page.get_image_info())
     return covered >= MIN_SCAN * area
+
+
+def read_scans(doc, read=None, searchable=False):
+    """
+    {page number: what was read, or None for a picture that cannot be read} for the scanned pages of the document.
+    """
+    numbers = [number for number, page in enumerate(doc) if is_scan(page, searchable)]
+    if len(numbers) > MAX_SCANNED:
+        raise UserError(
+            "too_many_scans", f"PDF ini punya {len(numbers)} halaman hasil scan. Sekali konversi bisa membaca paling banyak {MAX_SCANNED} "
+            "halaman scan, jadi pisahkan dulu PDF-nya.", pages=len(numbers), limit=MAX_SCANNED)
+    end = time.monotonic() + ALL_SECONDS
+    scans = {}
+
+    def read_one(number):
+        with WORK:
+            if time.monotonic() > end:
+                return
+            try:
+                scans[number] = (read or read_page)(doc[number])
+            except (Unreadable, subprocess.TimeoutExpired):
+                scans[number] = None
+
+    with ThreadPoolExecutor(AT_ONCE) as readers:
+        list(readers.map(read_one, numbers))
+    if len(scans) < len(numbers):
+        fitting = max(len(scans) // 2, 1)
+        raise UserError(
+            "scan_too_slow", f"Membaca halaman scan di PDF ini terlalu lama. Pisahkan dulu PDF-nya, misalnya per {fitting} "
+            "halaman, lalu konversi per bagian.", limit=fitting)
+    return scans
 
 
 def render(page):
@@ -70,8 +122,15 @@ def render(page):
 
 
 def tesseract(arguments, folder, seconds=SECONDS):
-    done = subprocess.run(["tesseract", *arguments], cwd=folder, capture_output=True, timeout=seconds,
-                          env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    shared = WORK.locked()
+    if shared:
+        WORK.release()
+    try:
+        done = subprocess.run(["tesseract", *arguments], cwd=folder, capture_output=True, timeout=seconds,
+                              env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    finally:
+        if shared:
+            WORK.acquire()
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
 
 
@@ -412,10 +471,11 @@ def for_reading(image, flat, light, masks, fills):
     return page, dark
 
 
-def read_words(gray, cells, languages, folder):
+def read_words(gray, cells, languages, folder, running=False):
     """
     [(left, top, right, bottom, baseline, size, [(left, right, top, bottom, text, confidence)])] in pixels. Every cell
-    is read on its own, so that the lines and the text of its neighbours do not mix.
+    is read on its own, so that the lines and the text of its neighbours do not mix. `running` is for text in paragraphs,
+    where a whole line tells more than its parts.
     """
     rest, names, places = gray.copy(), [], []
     for number, (left, top, right, bottom) in enumerate(cells):
@@ -449,10 +509,68 @@ def read_words(gray, cells, languages, folder):
             lines += [moved(line, left, top) for line in true_edges(one_line(found), wide)]
     if (rest < 150).sum() > 30:
         cv2.imwrite(os.path.join(folder, "rest.png"), rest)
-        found = [line for page in run_list(["rest.png"], languages, "11", folder) for line in page]
-        found = again_as_lines(rest, found, folder) if languages == JAPANESE else found
-        lines += found + left_out(rest, found, languages, folder)
+        found = [line for page in run_list(["rest.png"], languages, "3" if running else "11", folder) for line in page]
+        found = again_as_lines(rest, found, folder) if languages == JAPANESE and not running else found
+        if running and languages == JAPANESE:
+            # The boxes of Japanese words are too inexact to tell what was passed over
+            again = [line for page in run_list(["rest.png"], "jpn", "6", folder) for line in page]
+            lines += mark_differences(found, again)
+        else:
+            lines += second_look_at_signs(rest, found + left_out(rest, found, languages, folder), folder)
     return lines
+
+
+def second_look_at_signs(gray, lines, folder):
+    """
+    A digit that stands alone is sometimes read as a sign such as \u00bb or ?, which would be dropped as a speck, and the
+    point before an item of a list as the letter e. Both are looked at again.
+    """
+    result, names, places = [list(line[6]) for line in lines], [], []
+    usual = sorted(w[3] - w[2] for line in lines for w in line[6] if len(w[4]) > 2 and w[4].isalnum())
+    usual = usual[len(usual) // 2] if usual else 30
+    for n, line in enumerate(lines):
+        for m, (left, right, top, bottom, text, _) in enumerate(line[6]):
+            if len(text) != 1 or text in "-\u2013\u2014&%()/+=" or text.isalnum() and text not in "eo0O\u00a9\u00ae" or WIDE.match(text):
+                continue
+            part = gray[max(top - 3, 0):bottom + 3, max(left - 3, 0):right + 3]
+            ink = np.argwhere(part < 130)
+            if len(ink) < 12:
+                continue
+            (y0, x0), (y1, x1) = ink.min(axis=0), ink.max(axis=0) + 1
+            high, wide = y1 - y0, x1 - x0
+            if m == 0 and high < 0.62 * usual and 0.75 < wide / high < 1.33 and len(ink) > 0.7 * high * wide:
+                result[n][m] = (left, right, top, bottom, "\u2022", 100)
+            elif not text.isalnum() and high > 0.35 * usual:
+                name = f"sign{len(names)}.png"
+                large = cv2.resize(part[y0:y1, x0:x1], None, fx=max(40 / high, 1), fy=max(40 / high, 1), interpolation=cv2.INTER_CUBIC)
+                cv2.imwrite(os.path.join(folder, name), cv2.copyMakeBorder(large, *[MARGIN] * 4, cv2.BORDER_CONSTANT, value=255))
+                names.append(name)
+                places.append((n, m))
+    if names:
+        found = run_list(names, "eng", "10", folder, "-c", "tessedit_char_whitelist=0123456789")
+        for (n, m), read in zip(places, found):
+            words = [w for line in read for w in line[6]]
+            if len(words) == 1 and len(words[0][4]) == 1 and words[0][5] >= GUESS:
+                result[n][m] = (*result[n][m][:4], words[0][4], SURE - 1)
+    return [line[:6] + (words,) for line, words in zip(lines, result)]
+
+
+def mark_differences(lines, others):
+    """The lines, with less trust in the words that a second reading of the page does not have."""
+    text, other = ("".join(w[4] for line in some for w in line[6]) for some in (sorted(lines, key=lambda l: l[1]),
+                                                                              sorted(others, key=lambda l: l[1])))
+    same = [False] * len(text)
+    for start, _, size in SequenceMatcher(None, text, other, autojunk=False).get_matching_blocks():
+        same[start:start + size] = [True] * size
+    result, place = [], 0
+    for line in sorted(lines, key=lambda l: l[1]):
+        words = []
+        for word in line[6]:
+            agreed = all(same[place:place + len(word[4])])
+            words.append(word if agreed else (*word[:5], min(word[5], SURE - 1)))
+            place += len(word[4])
+        result.append(line[:6] + (words,))
+    return result
 
 
 def left_out(gray, lines, languages, folder):
@@ -705,7 +823,7 @@ def tails(lines, gray):
     return sorted(found)
 
 
-def one_mark(lines, gray):
+def one_mark(lines, gray, japanese=False):
     """
     A comma and a point look alike in a poor scan, and the difference makes a number a thousand times larger. A page
     writes its thousands in one way, so the numbers that go against the others are changed, and marked for a check.
@@ -727,6 +845,8 @@ def one_mark(lines, gray):
         # Only a comma reaches under the line, which is seen better in all numbers together
         middle = deep[len(deep) // 2]
         usual = "," if middle > 0.05 else "."
+    if japanese:
+        usual = ","  # Japan writes 350,000
     other = "," if usual == "." else "."
     for number, line in enumerate(lines):
         words = [w if not THOUSANDS.fullmatch(w[4]) or other not in w[4].replace("Rp.", "") else
@@ -779,6 +899,15 @@ class Look:
             return None
         distance = cv2.distanceTransform(np.pad(ink, 1), cv2.DIST_L2, 3)
         return float(np.percentile(distance[distance > 0], 80))
+
+    def weight(self, word):
+        """Like `stroke`, but exact enough to compare letters of different sizes: the ink divided by its outline."""
+        left, right, top, bottom = word[:4]
+        ink = np.pad(self.ink(word).astype(np.uint8), 1)
+        if ink.sum() < 20:
+            return None
+        outline = sum(cv2.arcLength(c, True) for c in cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)[0])
+        return 2 * float((255.0 - self.gray[top:bottom, left:right]).sum()) / 255 / outline
 
 
 def usual_sizes(lines, scale):
@@ -844,8 +973,11 @@ def one_line(lines):
     return sorted(result, key=lambda l: l[1])
 
 
-def read_page(page):
-    """The content of a scanned page, in points. Raises Unreadable when the picture is too poor."""
+def read_page(page, find_pictures=None, running=False):
+    """
+    The content of a scanned page, in points. Raises Unreadable when the picture is too poor. `find_pictures` also
+    looks for what is not text, as in `scan_to_page`.
+    """
     with tempfile.TemporaryDirectory(prefix="scan-") as folder:
         image, scale = render(page)
         turn, japanese = look_at(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), folder)
@@ -871,15 +1003,32 @@ def read_page(page):
         cells = find_cells(across, down, gray.shape, scale)
         fills = one_colour(fills_of_cells(cells, flat, find_fills(flat, scale)))
         clean, dark = for_reading(image, flat, light, mask, fills)
-        lines = read_words(clean, cells, JAPANESE if japanese else LATIN, folder)
+        lines = read_words(clean, cells, JAPANESE if japanese else LATIN, folder, running)
         if sureness(lines) < 35:
             raise Unreadable  # A photo
         if not japanese and sureness(lines, True) < SURE:
             # The script is hard to tell on a page with few letters
-            others = read_words(clean, cells, JAPANESE, folder)
+            others = read_words(clean, cells, JAPANESE, folder, running)
             if sureness(others, True) > sureness(lines, True) + 3 and any(WIDE.search(w[4]) for line in others for w in line[6]):
                 lines, japanese = others, True
-        pieces = make_pieces(lines, down, Look(image, clean, dark), scale, japanese)
+        pictures = []
+        if find_pictures:
+            pictures, photos = find_pictures(image, clean, lines, mask, fills, scale)
+            slack = 3 / scale
+
+            def beside(line, box, along):
+                """Whether the line is an edge of the photo, or something in it."""
+                at, start, end = line[0], (line[1] + line[2]) / 2, line[2] - line[1]
+                box = box if along == "across" else (box[1], box[0], box[3], box[2])
+                return box[1] - slack <= at <= box[3] + slack and box[0] <= start <= box[2] and end < box[2] - box[0] + 3 * slack
+
+            across = [l for l in across if not any(beside(l, box, "across") for box in photos)]
+            down = [l for l in down if not any(beside(l, box, "down") for box in photos)]
+            fills = [f for f in fills if not any(
+                b[0] - slack <= f[0] and b[1] - slack <= f[1] and f[2] <= b[2] + slack and f[3] <= b[3] + slack for b in photos)]
+            lines = [line[:6] + ([w for w in line[6] if not any(
+                p[0] <= (w[0] + w[1]) / 2 <= p[2] and p[1] <= (w[2] + w[3]) / 2 <= p[3] for p in photos)],) for line in lines]
+        pieces = make_pieces(lines, down, Look(image, clean, dark), scale, japanese, running)
 
         def color(at, start, end, along):
             """The colour of a line, from its darkest pixels."""
@@ -902,11 +1051,24 @@ def read_page(page):
 
         rect = pymupdf.Rect(0, 0, image.shape[1] * scale, image.shape[0] * scale)
         return Scan(pieces, [rule(l, "across") for l in across], [rule(l, "down") for l in down],
-                    [Fill(*(v * scale for v in f[:4]), f[4]) for f in fills], rect)
+                    [Fill(*(v * scale for v in f[:4]), f[4]) for f in fills], rect,
+                    [Picture(*picture) for picture in pictures])
 
 
-def make_pieces(lines, down, look, scale, japanese):
+def make_pieces(lines, down, look, scale, japanese, running=False):
+    if running:
+        # In a line that reads well, a poor word is a word that needs a check, and not a speck
+        lines = [line[:6] + ([(*w[:5], GUESS) if w[5] < GUESS and re.search(r"\w", w[4]) and sureness([line]) > SURE else w
+                              for w in line[6]],) for line in lines]
     lines = [line[:6] + ([w for w in line[6] if not is_noise(w, look.gray)],) for line in lines]
+    if running:
+        # What is left of a ruling line stands at the end of a line
+        ends = re.compile(r"[|_~\[\]{}]+")
+        for line in lines:
+            while line[6] and ends.fullmatch(line[6][-1][4]):
+                line[6].pop()
+            while line[6] and ends.fullmatch(line[6][0][4]):
+                line[6].pop(0)
     lines = [line for line in lines if line[6]]
     if sum(len(w[4]) for line in lines for w in line[6]) < 3 or sureness(lines) < READABLE:
         raise Unreadable
@@ -915,8 +1077,9 @@ def make_pieces(lines, down, look, scale, japanese):
     known = sorted(v for v in strokes.values() if v)
     usual = known[len(known) // 2] if known else 0
     lines = [line[:6] + (one_number(line[6]),) for line in lines]
-    one_mark(lines, look.gray)
+    one_mark(lines, look.gray, japanese)
     strokes.update({id(w): (look.stroke(w) or 0) / size for line, size in zip(lines, sizes) for w in line[6]})
+    heavy = heavy_words(lines, look) if running else set()
     pieces, scale = [], float(scale)
     for (left, top, right, bottom, base, _, words), size in zip(lines, sizes):
         chars = []
@@ -925,7 +1088,9 @@ def make_pieces(lines, down, look, scale, japanese):
             start, end, high, low, text, sure = word
             if NUMBER_LIKE.match(text) and sum(c.isdigit() for c in text) >= 2 and re.search(r"[OoIl|SB]", text):
                 text, sure = text.translate(LOOKALIKES), min(sure, SURE - 1)
-            style = Style("MS PGothic" if japanese else "Arial", size, bool(bold), False, look.color(word), False, False, 0,
+            if running and text in "!?*'":
+                sure = min(sure, SURE - 1)  # Often the small number of a footnote
+            style = Style("MS PGothic" if japanese else "Arial", size, id(word) in heavy if running else bool(bold), False, look.color(word), False, False, 0,
                           sure < SURE)
             if chars and not (WIDE.match(text[0]) and WIDE.match(chars[-1][2])):
                 chars.append((chars[-1][1], start * scale, " ", style))
@@ -940,6 +1105,32 @@ def make_pieces(lines, down, look, scale, japanese):
                 base = float(base)
                 pieces.append(Piece(own, base * scale - size * 0.88, base * scale + size * 0.22, base * scale, size))
     return pieces
+
+
+def heavy_words(lines, look):
+    """The ids of the bold words. A short word tells little, so it follows the one beside it."""
+    weights = {id(w): (look.weight(w) or 0) / line[5] for line in lines for w in line[6] if len(re.sub(r"\W", "", w[4])) > 2}
+    letters = sorted((weights[id(w)], len(w[4])) for line in lines for w in line[6] if weights.get(id(w)))
+    if not letters:
+        return set()
+    # Most of a page is not bold
+    half, usual = sum(n for _, n in letters) / 2, letters[0][0]
+    for usual, count in letters:
+        half -= count
+        if half <= 0:
+            break
+    heavy = set()
+    for line in lines:
+        known = [weights[id(w)] > 1.2 * usual if weights.get(id(w)) else None for w in line[6]]
+        if any(known):
+            # The words of one line are nearly always all bold, unless some are clearly not
+            known = [weights[id(w)] > 1.08 * usual if weights.get(id(w)) else None for w in line[6]]
+        before = next((k for k in known if k is not None), False)
+        for word, own in zip(line[6], known):
+            before = before if own is None else own
+            if before:
+                heavy.add(id(word))
+    return heavy
 
 
 def split_at_walls(chars, walls):
