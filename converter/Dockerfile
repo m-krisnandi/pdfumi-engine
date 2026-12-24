@@ -54,7 +54,7 @@ RUN mkdir -p $D/core-fonts /tmp/a /tmp/b \
 		--allfonts-web=/tmp/web.js --images=/tmp/a --output-web=/tmp/b \
 	&& python3 /app/japanese_fonts.py $D/server/FileConverter/bin/AllFonts.js \
 	&& rm -rf /tmp/*
-COPY server.py old_word.py old_sheet.py sheet_pages.py tall_rows.py word_pages.py /app/
+COPY server.py old_word.py old_sheet.py sheet_pages.py tall_rows.py word_pages.py slides.py /app/
 USER office
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["python3", "/app/server.py", "ping"]
 CMD ["python3", "-u", "/app/server.py"]

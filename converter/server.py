@@ -1,6 +1,6 @@
 """Converts Office files to PDF with x2t, over a Unix socket, so the container needs no network.
 
-Request:  "<docx|doc|xlsx|xls> <size>\n" + file, or "ping\n"
+Request:  "<docx|doc|xlsx|xls|pptx> <size>\n" + file, or "ping\n"
 Response: "OK <size>\n" + PDF, or one word: PASSWORD, DAMAGED, OLD_FORMAT, TOO_BIG, BUSY, FAILED
 """
 import os
@@ -14,11 +14,13 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import old_sheet
 import old_word
 import sheet_pages
+import slides
 import word_pages
 
 SOCKET = os.environ.get("OFFICE_SOCKET", "/run/office/office.sock")
@@ -74,6 +76,10 @@ def convert(source: Path, work: Path):
     turned = word_pages.prepare(source) if source.suffix == ".docx" else []
     if source.suffix == ".xlsx":
         sheet_pages.prepare(source)
+    if source.suffix == ".pptx":
+        if not zipfile.is_zipfile(source):
+            return "DAMAGED"  # x2t blames its settings
+        slides.prepare(source)
     if source.suffix == ".xls":
         prepared = old_sheet.to_xlsx(source, lambda target: run_x2t(source, target, temp, work, kind=XLSX, timeout=XLS_TIMEOUT))
         source = prepared or source
@@ -123,7 +129,7 @@ class Handler(socketserver.StreamRequestHandler):
         if kind == "ping":
             self.wfile.write(b"OK 0\n")
             return
-        if kind not in ("docx", "doc", "xlsx", "xls") or not size.isdigit() or int(size) > MAX_INPUT:
+        if kind not in ("docx", "doc", "xlsx", "xls", "pptx") or not size.isdigit() or int(size) > MAX_INPUT:
             self.wfile.write(b"FAILED\n")
             return
         with tempfile.TemporaryDirectory(prefix="office-", ignore_cleanup_errors=True) as folder:

@@ -51,6 +51,10 @@ class ServerTest(unittest.TestCase):
         file = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + "EncryptedPackage".encode("utf-16le")
         self.assertEqual(self.ask(b"docx %d\n" % len(file), file), b"PASSWORD\n")
 
+    def test_a_pptx_that_is_no_zip_is_damaged(self):
+        self.x2t("exit 88")
+        self.assertEqual(self.ask(b"pptx 3\n", b"abc"), b"DAMAGED\n")
+
     def test_says_when_x2t_crashes_on_an_old_file(self):
         self.x2t("kill -ABRT $$")
         for kind, word in ((b"doc", b"OLD_FORMAT\n"), (b"xls", b"OLD_FORMAT\n"), (b"docx", b"FAILED\n")):
