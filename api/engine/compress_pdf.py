@@ -81,7 +81,8 @@ def run_ghostscript(gs, input_path, output_path, dpi, loss, mono_dpi, extra=()):
 def compress_to_target(input_path, output_path, target_kb, with_sharper=False):
     """Make the file fit, losing no more than that takes.
 
-    With with_sharper, a result that lost much follows a larger and sharper one in the same file.
+    With with_sharper, the result stands between a larger file whose pictures are still clear and the sharpest one,
+    where there are any.
     """
     compress_pdf(input_path, output_path)
     with pymupdf.open(input_path) as before, pymupdf.open(output_path) as after:
@@ -92,15 +93,14 @@ def compress_to_target(input_path, output_path, target_kb, with_sharper=False):
     with open(output_path, "rb") as file:
         basic = file.read()
     try:
-        result, how, sharper = fit_pdf.fit(basic, fit_pdf.limit_of(target_kb))
+        fitted = fit_pdf.fit(basic, fit_pdf.limit_of(target_kb))
     except Exception as ex:
         print(f"[WARNING] The target was not tried: {ex}")
-        result, how, sharper = basic, fit_pdf.OVER, None
-    if not with_sharper:
-        sharper = None
+        fitted = fit_pdf.Fitted(basic, fit_pdf.OVER)
+    clear, sharpest = (fitted.clear or b"", fitted.sharpest or b"") if with_sharper else (b"", b"")
     with open(output_path, "wb") as file:
-        file.write((sharper or b"") + result)
-    print(f"NOTICE: fit={how} sharper={len(sharper or b'')}")
+        file.write(clear + fitted.file + sharpest)
+    print(f"NOTICE: fit={fitted.how} sharper={len(clear)} sharpest={len(sharpest)} parts={fitted.parts}")
 
 def compress_both_ways(input_path, output_path):
     """Write the basic result followed by the strong one, and say where the second one starts."""

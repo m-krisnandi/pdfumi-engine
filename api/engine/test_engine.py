@@ -29,6 +29,7 @@ import openpyxl
 import zipfile
 
 import compress_pdf
+import fit_pdf
 import fixed_page
 import glyph_text
 import formulas
@@ -147,7 +148,9 @@ class TestNativeEngine(unittest.TestCase):
         notice = dict(part.split("=") for part in said.getvalue().split()[1:])
         with open(out, "rb") as file:
             data = file.read()
-        return notice, data[int(notice["sharper"]):], data[:int(notice["sharper"])]
+        start, end = int(notice["sharper"]), len(data) - int(notice["sharpest"])
+        self.sharpest = data[end:]
+        return notice, data[start:end], data[:start]
 
     def test_slides_full_of_photos_fit_and_keep_their_text(self):
         for with_field in (False, True):
@@ -219,9 +222,87 @@ class TestNativeEngine(unittest.TestCase):
             shape.finish(width=0.1)
             shape.commit()
             notice, small_file, sharper = self._fit(doc, 60)
-        self.assertIn(notice["fit"], ("pictures", "unreadable"))
         self.assertLessEqual(len(small_file), 60_000)
-        self.assertGreater(len(sharper), len(small_file))
+        self.assertNotEqual("over", notice["fit"])
+        self.assertGreater(len(sharper), 150_000, "the drawing itself can still be had")
+
+    @staticmethod
+    def _dots(page, count, box, colour):
+        """One shape of many round dots, the way design programs export a pattern."""
+        path = []
+        for n in range(count):
+            x, y, r = box.x0 + n * 7919 % 9973 / 9973 * box.width, box.y0 + n * 104729 % 9967 / 9967 * box.height, 0.8 + n % 5 / 10
+            path.append(f"{x + r:.4f} {y:.4f} m {x + r:.4f} {y + r * .55:.4f} {x + r * .55:.4f} {y + r:.4f} {x:.4f} {y + r:.4f} c "
+                        f"{x - r:.4f} {y + r:.4f} {x - r:.4f} {y - r:.4f} {x:.4f} {y - r:.4f} c h")
+        return f"q {colour} rg {' '.join(path)} f Q"
+
+    def _design_deck(self):
+        """Wide slides with real text, photos, and on some of them a dense pattern between a box and the text."""
+        doc = fitz.open()
+        for number in range(6):
+            page = doc.new_page(width=1440, height=810)
+            photo = io.BytesIO()
+            Image.effect_noise((90, 60), 90).convert("RGB").resize((1800, 1200), Image.BICUBIC).save(photo, "JPEG", quality=95)
+            page.insert_image(fitz.Rect(900, 200, 1400, 533), stream=photo.getvalue())
+            if number % 2 == 0:
+                xref = doc.get_new_xref()
+                doc.update_object(xref, "<<>>")
+                doc.update_stream(xref, ("q 0.9 0.9 1 rg 40 40 600 300 re f Q " + self._dots(page, 6000, fitz.Rect(20, 20, 700, 500), "0.1 0.3 0.2")
+                                         + " q 1 0 0 rg 60 60 200 80 re f Q").encode())
+                doc.xref_set_key(page.xref, "Contents", f"[{' '.join(f'{x} 0 R' for x in page.get_contents())} {xref} 0 R]")
+            page.insert_text((80, 740), f"Slide {number}: 1,250 units (12.5%)", fontsize=22)
+        return doc
+
+    def test_a_dense_pattern_becomes_a_picture_and_the_text_stays(self):
+        with self._design_deck() as doc:
+            words = [page.get_text().split() for page in doc]
+            whole = doc[0].get_pixmap(dpi=36)
+            notice, small_file, sharper = self._fit(doc, 100)
+        self.assertEqual("softer", notice["fit"])
+        self.assertLessEqual(len(small_file), 100_000)
+        for data in (small_file, sharper, self.sharpest):
+            with fitz.open("pdf", data) as result:
+                self.assertEqual(words, [page.get_text().split() for page in result])
+        with fitz.open("pdf", sharper) as result:
+            drawn = result[0].get_pixmap(dpi=36)
+            self.assertLess(sum(abs(a - b) for a, b in zip(whole.samples, drawn.samples)) / len(whole.samples), 5)
+            x, y = 160 // 2, drawn.height - 100 // 2
+            self.assertEqual((255, 0, 0), drawn.pixel(x, y), "what lies over the pattern stays over it")
+
+    def test_only_the_heavy_shape_is_drawn_as_a_picture(self):
+        with self._design_deck() as doc:
+            before = doc[0].read_contents()
+            self.assertEqual([0, 2, 4], fit_pdf.drawings.flatten(doc, lambda page: 100))
+            after = doc[0].read_contents()
+            self.assertLess(len(after), len(before) / 50)
+            for box in (b"40 40 600 300 re", b"60 60 200 80 re"):
+                self.assertIn(box, after)
+            self.assertEqual(1, len({name for page in (doc[0], doc[2], doc[4]) for name in fit_pdf.drawings.re.findall(rb"PDFumiDrawing\d+", page.read_contents())}),
+                             "the same pattern is stored once")
+
+    def test_page_parts_are_read_with_strings_and_pictures_inside(self):
+        data = b"q 1 0 0 1 5 5 cm (a \\) f (b) Q) Tj BI /W 1 ID \x00Q f\nEI Q /P <</MCID 0>> BDC 0 0 5 5 re W n 1 1 2 2 re f EMC"
+        names = [name for name, _, _ in fit_pdf.drawings.operators(data)]
+        self.assertEqual([b"q", b"cm", b"Tj", b"BI", b"Q", b"BDC", b"re", b"W", b"n", b"re", b"f", b"EMC"], names)
+        with self.assertRaises(ValueError):
+            list(fit_pdf.drawings.operators(b"(never closed"))
+
+    def test_equal_letter_shapes_are_stored_once(self):
+        with fitz.open() as doc:
+            for text in ("Budget for paint and brushes", "Brushes and paint in the budget", "Another budget, another brush"):
+                with fitz.open() as part:
+                    page = part.new_page()
+                    page.insert_font(fontname="F0", fontfile="/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf")
+                    page.insert_text((60, 80), text, fontname="F0", fontsize=14)
+                    part.subset_fonts()
+                    doc.insert_pdf(part)
+            source = doc.tobytes(garbage=3, deflate=True)
+        result = fit_pdf.shared_fonts.share(source)
+        self.assertLess(len(result), len(source))
+        with fitz.open("pdf", source) as before, fitz.open("pdf", result) as after:
+            for old, new in zip(before, after):
+                self.assertEqual(old.get_text(), new.get_text())
+                self.assertEqual(old.get_pixmap(dpi=150).samples, new.get_pixmap(dpi=150).samples)
 
     def test_the_limit_is_safe_for_both_ways_of_counting(self):
         self.assertEqual([200_000, 1_000_000, 5_000_000], [compress_pdf.fit_pdf.limit_of(kb) for kb in (200, 1024, 5120)])

@@ -6,6 +6,9 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
+import drawings
+import shared_fonts
+
 SHARPEST = 150  # Dots per inch
 READABLE = 80  # Below this, small print on a coloured scan can hardly be read
 SOFT = 72  # Below this, a photo beside real text looks soft
@@ -13,12 +16,19 @@ LEGIBLE = 60  # Below this, ordinary text in a picture can hardly be read
 COARSEST = 18
 STEPS = 36
 SMALL = 1500  # Bytes. Making a picture like this smaller wins nothing
+LARGEST = 40_000_000  # Bytes of a sharper file that is worth sending along
 ROOM = 600  # Bytes for what changes in the file when its pictures do
 
 MONO = (200, 170, 150, 130, 115, 100)  # Dots per inch for black and white, where letters need far fewer bytes
 
 FITS, SOFTER, BLACK_AND_WHITE, PICTURES, OVER = "fits", "softer", "mono", "pictures", "over"
 UNREADABLE = "unreadable"  # It fits, but only as pictures whose text can hardly be read
+
+
+def seen_share(page):
+    """How much of its size a page is seen at. Slides are often 20 inches wide, and nobody looks at them that large."""
+    longest = max(page.rect.width, page.rect.height) / 72
+    return max(2 / 3, 13.33 / longest) if longest > 17 else 1
 
 
 def limit_of(target_kb):
@@ -91,7 +101,7 @@ class Picture:
         doc.update_stream(self.xref, data, compress=0)
         for key, value in (("Width", width), ("Height", height), ("BitsPerComponent", 8), ("Filter", "/DCTDecode"),
                            ("ColorSpace", "/DeviceGray" if self.image.mode == "L" else "/DeviceRGB"),
-                           ("DecodeParms", "null"), ("Decode", "null")):
+                           ("DecodeParms", "null"), ("Decode", "null"), ("Interpolate", "true")):
             doc.xref_set_key(self.xref, key, str(value))
 
 
@@ -104,11 +114,12 @@ def pictures_of(doc):
         sizes[xref] = max(before[0], inches[0]), max(before[1], inches[1])
 
     for page in doc:
+        share = seen_share(page)
         for image in page.get_images(full=True):
             masks[image[0]] = image[1]
         for info in page.get_image_info(xrefs=True):
             a, b, c, d = info["transform"][:4]
-            inches = ((a * a + b * b) ** 0.5 / 72, (c * c + d * d) ** 0.5 / 72)
+            inches = ((a * a + b * b) ** 0.5 / 72 * share, (c * c + d * d) ** 0.5 / 72 * share)
             show(shown, info["xref"], inches)
             if masks.get(info["xref"]):
                 show(edges, masks[info["xref"]], inches)
@@ -163,7 +174,7 @@ def as_pictures(source, limit):
                 dpi, quality = setting(step)
                 pages, size = [], 0
                 for page in doc:
-                    pixmap = page.get_pixmap(dpi=max(1, round(dpi)), alpha=False)
+                    pixmap = page.get_pixmap(dpi=max(1, round(dpi * seen_share(page))), alpha=False)
                     pages.append(jpeg(Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples), quality))
                     size += len(pages[-1]) + 260
                     if size > limit and step < STEPS - 1:
@@ -263,15 +274,37 @@ def is_scan(doc):
     return scans * 2 > len(doc)
 
 
-def fit(basic, limit):
-    """(result, how it fits, a sharper file or None).
+class Fitted:
+    """What came out: the file, how it fits, and larger files that lost less.
 
-    basic is the file after ordinary compression.
+    clear is the smallest file whose pictures and scanned text are still clear, sharpest is ordinary compression, and
+    parts is how many files of the wanted size the clear one would take, or 0 when that makes no sense.
     """
-    if len(basic) <= limit:
-        return basic, FITS, None
+
+    def __init__(self, file, how, clear=None, sharpest=None, parts=0):
+        self.file, self.how, self.clear, self.sharpest, self.parts = file, how, clear, sharpest, parts
+
+
+def lighter(basic):
+    """(the file with heavy line work as pictures and equal letter shapes stored once, whether line work changed)."""
     with pymupdf.open(stream=basic, filetype="pdf") as doc:
-        scan = is_scan(doc)
+        changed = drawings.flatten(doc, lambda page: SHARPEST * seen_share(page))
+        source = packed(doc) if changed else basic
+    return shared_fonts.share(source), changed
+
+
+def has_few_words(source):
+    """Whether a file holds so little text that its line work may well be the letters."""
+    with pymupdf.open(stream=source, filetype="pdf") as doc:
+        return sum(len(page.get_text().split()) for page in doc) < 5 * len(doc)
+
+
+def fit(basic, limit):
+    """What the file becomes, from the file after ordinary compression."""
+    if len(basic) <= limit:
+        return Fitted(basic, FITS)
+    with pymupdf.open(stream=basic, filetype="pdf") as doc:
+        scan, count = is_scan(doc), len(doc)
         clear = READABLE if scan else SOFT
         if doc.is_form_pdf:  # Ordinary compression leaves the fonts of a form whole
             try:
@@ -282,17 +315,37 @@ def fit(basic, limit):
     smaller = SmallerPictures(basic)
     small, dpi = smaller.within(limit)
     if dpi and dpi >= clear:
-        return small, FITS, None
-    last = next(step for step in reversed(range(STEPS)) if setting(step)[0] >= clear)
-    sharper = smaller.at(last)
+        return Fitted(small, FITS)
+    drawn = []
+    try:
+        light, drawn = lighter(basic)
+        if len(light) < len(basic):
+            smaller = SmallerPictures(light)
+            small, dpi = smaller.within(limit)
+    except Exception as ex:
+        print(f"[WARNING] Drawings and fonts stay as they are: {ex}")
+        drawn = []
+    if dpi and dpi >= clear:
+        return Fitted(small, SOFTER if drawn else FITS, None, basic if drawn else None)
+    middle = smaller.at(next(step for step in reversed(range(STEPS)) if setting(step)[0] >= clear))
+    sharpest = basic if len(basic) > 1.3 * len(middle) and len(basic) <= LARGEST else None
+    if dpi and len(middle) < 1.2 * len(small):  # Nobody needs to choose between these two
+        middle = None
+    parts = -(-len(middle or b"") * 10 // (limit * 9))
+    parts = parts if 1 < parts <= count else 0
+
+    def result(file, how):
+        return Fitted(file, how, middle, sharpest, parts)
     mono = in_black_and_white(basic, limit) if scan else None
     if mono:
-        return mono, BLACK_AND_WHITE, sharper
+        return result(mono, BLACK_AND_WHITE)
     if dpi:
-        return small, UNREADABLE if scan and dpi < LEGIBLE else SOFTER, sharper
-    drawn, dpi = as_pictures(basic, limit)
+        hard = dpi < LEGIBLE and (scan or (drawn and has_few_words(basic)))
+        return result(small, UNREADABLE if hard else SOFTER)
+    pictures, dpi = as_pictures(basic, limit)
     if dpi:
-        return drawn, PICTURES if dpi >= LEGIBLE else UNREADABLE, sharper
+        return result(pictures, PICTURES if dpi >= LEGIBLE else UNREADABLE)
     # Nothing fits, so what counts is that it can be read
-    result = sharper if scan else small
-    return result, OVER, sharper if len(sharper) > len(result) * 1.1 else None
+    if scan:
+        return Fitted(middle, OVER, None, sharpest, parts)
+    return result(small, OVER) if len(middle) > len(small) * 1.1 else Fitted(small, OVER, None, sharpest, parts)
