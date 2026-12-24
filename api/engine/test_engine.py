@@ -66,6 +66,71 @@ class TestNativeEngine(unittest.TestCase):
         self.assertTrue(os.path.exists(out_strong))
         self.assertGreater(os.path.getsize(out_strong), 0)
 
+    def test_compress_pdf_shrinks_an_ordinary_office_scan(self):
+        src_pdf = os.path.join(self.temp_dir.name, "office.pdf")
+        page_image = Image.new("L", (1654, 2339), 250)  # A4 at 200 dpi, as most scanners save it
+        draw = ImageDraw.Draw(page_image)
+        for row in range(55):
+            draw.text((140, 100 + row * 40), f"Line {row}: the quick brown fox jumps over the lazy dog", fill=20, font_size=28)
+        picture = io.BytesIO()
+        page_image.save(picture, "JPEG", quality=92)
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            page.insert_image(page.rect, stream=picture.getvalue())
+            doc.save(src_pdf)
+        sizes = []
+        for level in ("basic", "strong"):
+            out_pdf = os.path.join(self.temp_dir.name, f"office_{level}.pdf")
+            compress_pdf.compress_pdf(src_pdf, out_pdf, level=level)
+            sizes.append(os.path.getsize(out_pdf))
+        self.assertLess(sizes[0], os.path.getsize(src_pdf) * 0.8)
+        self.assertLess(sizes[1], sizes[0])
+
+    def test_compress_both_ways_gives_two_whole_files(self):
+        src_pdf = os.path.join(self.temp_dir.name, "photo.pdf")
+        with fitz.open() as doc:
+            picture = io.BytesIO()
+            Image.effect_noise((1800, 1800), 60).convert("RGB").save(picture, "JPEG", quality=95)
+            doc.new_page().insert_image((50, 50, 550, 550), stream=picture.getvalue())
+            doc.save(src_pdf)
+        out = os.path.join(self.temp_dir.name, "both.bin")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            compress_pdf.compress_both_ways(src_pdf, out)
+        start = int(said.getvalue().split("basic=")[1])
+        with open(out, "rb") as file:
+            data = file.read()
+        self.assertLess(len(data) - start, start)
+        for part in (data[:start], data[start:]):
+            with fitz.open("pdf", part) as doc:
+                self.assertEqual(1, len(doc))
+
+    def test_compress_to_target_goes_only_as_far_as_needed(self):
+        src_pdf = os.path.join(self.temp_dir.name, "scan.pdf")
+        page_image = Image.new("RGB", (2480, 3508), "white")
+        draw = ImageDraw.Draw(page_image)
+        for row in range(60):
+            draw.text((200, 150 + row * 54), f"Line {row}: the quick brown fox jumps over the lazy dog", fill="black", font_size=40)
+        page_image.paste(Image.effect_noise((900, 700), 60).convert("RGB"), (1400, 2600))
+        picture = io.BytesIO()
+        page_image.save(picture, "JPEG", quality=95)
+        with fitz.open() as doc:
+            for _ in range(2):
+                page = doc.new_page(width=595, height=842)
+                page.insert_image(page.rect, stream=picture.getvalue() + bytes([len(doc)]))
+            doc.save(src_pdf)
+
+        sizes = []
+        for target_kb in (100000, 250, 1):
+            out_pdf = os.path.join(self.temp_dir.name, f"target_{target_kb}.pdf")
+            compress_pdf.compress_to_target(src_pdf, out_pdf, target_kb * 1024)
+            sizes.append(os.path.getsize(out_pdf))
+            with fitz.open(out_pdf) as doc:
+                self.assertEqual(2, len(doc))
+        self.assertLessEqual(sizes[1], 250 * 1024)
+        self.assertGreater(sizes[0], sizes[1])
+        self.assertGreater(sizes[2], 1024, "an impossible target gives the smallest file, not an error")
+
     def test_compress_pdf_keeps_page_orientation(self):
         for upright in (True, False):
             src_pdf = os.path.join(self.temp_dir.name, "rotated.pdf")
@@ -154,6 +219,18 @@ class TestNativeEngine(unittest.TestCase):
                     for blob in pictures.values()
                 ]
                 self.assertTrue(yellow and all(share > 0.02 for share in yellow), yellow)
+
+    def test_pdf_to_docx_keeps_spaces_taken_from_another_font(self):
+        space = {"c": " "}
+        look = {"size": 12, "flags": 0, "color": 0, "alpha": 255, "char_flags": 16, "bbox": (0, 0, 9, 9)}
+        line = {"spans": [
+            {**look, "font": "NotoSansMyanmar", "chars": [{"c": c} for c in "အရ\u1031\u102c\u102c"]},
+            {**look, "font": "Helvetica", "chars": [space]},
+            {**look, "font": "NotoSansMyanmar", "chars": [{"c": "ခ"}]},
+        ]}
+        pdf_to_docx.join_words(line)
+        self.assertEqual("အရ\u1031\u102c ခ", "".join(c["c"] for span in line["spans"] for c in span["chars"]))
+        self.assertTrue(all("".join(c["c"] for c in span["chars"]).strip() for span in line["spans"]))
 
     def test_pdf_to_docx_keeps_spaces_that_only_exist_as_gaps(self):
         doc = fitz.open()

@@ -101,6 +101,15 @@ def family(name, asian=False):
     return FAMILIES.get(key) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"(PS)?MT$", "", plain)).replace("_", " ").strip()
 
 
+def without_doubled_signs(chars):
+    """A Burmese glyph can stand for two letters, and its vowel sign is then read twice. No word doubles one."""
+    kept = []
+    for char in chars:
+        if not (kept and char["c"] == kept[-1]["c"] and "\u102b" <= char["c"] <= "\u103e"):
+            kept.append(char)
+    return kept
+
+
 def text_lines(page):
     """The visible lines of text, each cut where a wide gap shows that two texts stand side by side."""
     lines = []
@@ -168,7 +177,7 @@ def make_span(span, chars):
     for char in chars:
         if char["c"].strip():
             box |= pymupdf.Rect(char["bbox"])
-    text = "".join(char["c"] for char in chars).translate(RADICALS)
+    text = "".join(char["c"] for char in without_doubled_signs(chars)).translate(RADICALS)
     return {**span, "text": text, "box": box, "base": chars[0]["origin"]}
 
 

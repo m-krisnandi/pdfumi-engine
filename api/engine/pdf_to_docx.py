@@ -10,7 +10,9 @@ from pdf2docx.font.Fonts import Fonts
 from pdf2docx.page.RawPageFactory import RawPageFactory
 from pdf2docx.page.RawPageFitz import RawPageFitz
 
-from fixed_page import Writer, family, pages_with_fixed_place, without_tag, write_fixed_page
+from fixed_page import (
+    Writer, family, pages_with_fixed_place, without_doubled_signs, without_tag, write_fixed_page,
+)
 from long_docx import Pages
 from upright import make_upright
 
@@ -21,8 +23,8 @@ SAME_LOOK = ("size", "flags", "font", "color", "alpha")
 
 def join_words(line):
     """
-    MuPDF puts each space that it adds between two words in a span of its own, and pdf2docx
-    drops spans of only spaces. This joins them with the text before them.
+    A space that MuPDF adds between two words, or that the PDF takes from another font, is a
+    span of its own, and pdf2docx drops those. This joins them with the text before them.
     """
     spans = []
     for span in line["spans"]:
@@ -31,11 +33,13 @@ def join_words(line):
         same_look = last and all(last[key] == span[key] for key in SAME_LOOK) and (
             last["char_flags"] | SYNTHETIC == span["char_flags"] | SYNTHETIC
         )
-        if last and (same_look or blank and span["char_flags"] & SYNTHETIC):
+        if last and (same_look or blank):
             last["chars"] += span["chars"]
             last["bbox"] = tuple(pymupdf.Rect(last["bbox"]) | pymupdf.Rect(span["bbox"]))
         else:
             spans.append(span)
+    for span in spans:
+        span["chars"] = without_doubled_signs(span["chars"])
     line["spans"] = spans
 
 
