@@ -7,12 +7,15 @@ import pymupdf
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
+from pdf2docx.common import constants
 from pdf2docx.font.Fonts import Fonts
 from pdf2docx.page.RawPageFactory import RawPageFactory
 from pdf2docx.page.RawPageFitz import RawPageFitz
 
+import rtl_page
 import scan_content
 import scan_to_page
+import writing_order
 from fixed_page import (
     Writer, family, pages_with_fixed_place, without_doubled_signs, without_tag, write_fixed_page,
 )
@@ -48,17 +51,30 @@ def join_words(line):
 
 
 class PageWithSpaces(RawPageFitz):
+    mirrored = False  # Whether the page that was read last runs from right to left
+
     def _preprocess_text(self, **settings):
         blocks = super()._preprocess_text(**settings)
+        PageWithSpaces.mirrored = writing_order.right_to_left(blocks)
+        writing_order.mend(blocks, self.page_engine, pymupdf.TEXT_MEDIABOX_CLIP | pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE)
         for block in blocks:
             for line in block.get("lines", []):
                 join_words(line)
         return blocks
 
+    def extract_raw_dict(self, **settings):
+        raw = super().extract_raw_dict(**settings)
+        if raw and PageWithSpaces.mirrored:
+            rtl_page.mirror(raw)
+        return raw
+
 
 # pdf2docx has no setting for the class that reads a page
 RawPageFactory.MAP["PYMUPDF"] = PageWithSpaces
 
+
+# Full stops and question marks of Arabic, Urdu and Burmese also end a paragraph
+constants.SENTENCE_END_PUNC += "\u061f\u06d4\u104b"
 
 # pdf2docx cuts names at the first dash
 Fonts._normalized_font_name = staticmethod(lambda name: without_tag(name).split("-")[0])
@@ -273,6 +289,7 @@ def highlight(document, colors):
 
 def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     with pymupdf.open(input_path) as doc:
+        problem = writing_order.problem_of(doc, doc.pages(start_page, end_page))
         scans, doubtful = scan_content.read_scans(doc, scan_to_page.read, searchable=True), Counter()
         for number, scan in scans.items():
             if scan:
@@ -294,11 +311,16 @@ def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
             rest.save(rest_path)
         try:
             with Pages(rest_path) as pages:
+                body = document.element.body
                 for number in sorted(fixed | set(flowing)):
+                    before = max(len(body) - 1, 0)
+                    PageWithSpaces.mirrored = False
                     if number in fixed:
                         write_fixed_page(writer, doc, number)
+                        rtl_page.finish_fixed(list(body)[before:-1])
                     else:
                         pages.write(places[number], document)
+                        rtl_page.finish(document, list(body)[before:-1], PageWithSpaces.mirrored)
         finally:
             os.remove(rest_path)
     let_rows_grow(document)
@@ -310,6 +332,8 @@ def convert_pdf_to_docx(input_path, output_path, start_page=0, end_page=None):
     highlight(document, doubtful)
     tidy(document)
     document.save(output_path)
+    if problem:
+        print(f"NOTICE: text={problem}")
     if scans:
         unread = sum(scan is None for scan in scans.values())
         print(f"NOTICE: scanned={len(scans)} unread={unread} doubtful={doubtful.total()}")

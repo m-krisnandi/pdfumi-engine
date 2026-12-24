@@ -13,6 +13,9 @@ from docx.oxml import parse_xml
 from docx.shared import Pt
 from PIL import Image
 
+import writing_order
+from writing_order import RTL
+
 EMU = 12700
 DPI = 200
 # Long sets of slides get smaller pictures, or they would take longer than a visitor waits
@@ -34,7 +37,6 @@ NAMESPACES = " ".join(
 BOLD = re.compile(r"bold|black|heavy|semibold|demi|-w[6-9]", re.I)
 ITALIC = re.compile(r"italic|oblique", re.I)
 CJK = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]")
-RTL = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
 # What Word calls the fonts whose name in a PDF has no spaces
 FAMILIES = {
     "meiryoui": "Meiryo UI", "meiryo": "Meiryo", "yugothicui": "Yu Gothic UI", "yugothic": "Yu Gothic",
@@ -114,7 +116,7 @@ def text_lines(page):
     """The visible lines of text, each cut where a wide gap shows that two texts stand side by side."""
     lines = []
     flags = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_MEDIABOX_CLIP
-    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+    for block in writing_order.mend(page.get_text("rawdict", flags=flags)["blocks"], page, flags):
         for raw in block.get("lines", []):
             across, up = raw["dir"]
             turn = round(np.degrees(np.arctan2(up, across)))

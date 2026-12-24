@@ -20,9 +20,11 @@ from decimal import Decimal
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 import fitz  # PyMuPDF
+import pymupdf
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import docx
+from docx.oxml.ns import qn
 import openpyxl
 import zipfile
 
@@ -34,7 +36,9 @@ import pdf_to_xlsx
 import image_ops
 import pdf_to_images
 import ocr_pdf
+import rtl_page
 import scan_content
+import writing_order
 from user_error import UserError
 
 class TestNativeEngine(unittest.TestCase):
@@ -1096,6 +1100,108 @@ class TestNativeEngine(unittest.TestCase):
         text = fitz.open("pdf", doc.tobytes())[0].get_text()
         self.assertNotRegex(text.strip(), "[ \u3000·]")
         self.assertIn("避難訓練", text)
+
+
+class WritingOrderTest(unittest.TestCase):
+    def line(self, *glyphs, dir=(1, 0)):
+        """A line as MuPDF reads it: (letter, left, right)."""
+        chars = [{"c": c, "bbox": (x0, 0, x1, 10), "origin": (x0, 8)} for c, x0, x1 in glyphs]
+        span = {"size": 10, "flags": 0, "font": "F", "color": 0, "chars": chars, "bbox": (0, 0, 100, 10), "origin": (0, 8)}
+        return [{"type": 0, "bbox": (0, 0, 100, 10), "lines": [{"dir": dir, "wmode": 0, "bbox": (0, 0, 100, 10), "spans": [span]}]}]
+
+    def drawn(self, text):
+        """Letters of one width from left to right."""
+        return self.line(*((char, place * 5, place * 5 + 5) for place, char in enumerate(text)))
+
+    def read(self, blocks):
+        return writing_order.text_of(writing_order.mend(blocks)).strip()
+
+    def test_right_to_left_text_with_numbers_and_latin(self):
+        for drawn, typed in (
+            (".2026 \u05ea\u05e0\u05e9\u05d1", "\u05d1\u05e9\u05e0\u05ea 2026."),
+            ("18%-\u05d1 \u05dc\u05d3\u05d2", "\u05d2\u05d3\u05dc \u05d1-18%"),
+            ("%18 \u0648\u0645\u0646", "\u0646\u0645\u0648 18%"),
+            ("7890-0812 \u0645\u0642\u0631", "\u0631\u0642\u0645 0812-7890"),
+            ("4,500 \u0644\u0635\u062a", "\u062a\u0635\u0644 4,500"),
+            ("\u0645\u0648\u064a Google Drive \u0631\u0628\u0639", "\u0639\u0628\u0631 Google Drive \u064a\u0648\u0645"),
+            (")\u0628\u0623( \u062f\u062c", "\u062c\u062f (\u0623\u0628)"),
+        ):
+            self.assertEqual(typed, self.read(self.drawn(drawn)))
+
+    def test_joined_letters_and_marks(self):
+        # Lam and alef are one glyph, and the alef then has no width. The fatha stands over the ba.
+        self.assertEqual("\u062e\u0644\u0627\u0644", self.read(self.line(
+            ("\u062e", 20, 25), ("\u0627", 20, 20), ("\u0644", 10, 20), ("\u0644", 5, 10))))
+        self.assertEqual("\u0628\u064e\u062a", self.read(self.line(("\u062a", 0, 5), ("\u064e", 7, 7), ("\u0628", 5, 10))))
+
+    def test_persian_and_urdu_letters_that_a_mac_writes_as_arabic(self):
+        self.assertEqual("\u06af\u0647 \u06f1\u06f4", self.read(self.drawn("\u0661\u06f4 \u06be\u06af")))
+        self.assertEqual("\u06c1\u06d2", self.read(self.drawn("\u06d2\u0647")))
+        kurdish = "\u06d5\u06af\u06be"
+        self.assertEqual(kurdish[::-1], self.read(self.drawn(kurdish)))
+
+    def test_date_stays_in_order_in_word(self):
+        document = docx.Document()
+        run = document.add_paragraph().add_run("\u064a\u0648\u0645 24/12/2026 \u0635")
+        rtl_page.split_run(run._r)
+        runs = document.paragraphs[0]._p.findall(qn("w:r"))
+        self.assertEqual([(True, "\u064a\u0648\u0645 "), (False, "24/12/2026"), (True, " \u0635")],
+                         [(r.find(qn("w:rPr") + "/" + qn("w:rtl")) is not None, r.find(qn("w:t")).text) for r in runs])
+
+    def test_burmese_signs(self):
+        self.assertEqual("\u1014\u103e\u1005\u103a", self.read(self.drawn("\u1014\u103e\u103e\u1005\u103a")))
+        # Glyphs in the order of the paper: the e and the ra come first
+        self.assertEqual("\u1000\u103c\u1031\u1038 \u1014\u1031", self.read(self.drawn("\u1031\u103c\u1000\u1038 \u1031\u1014")))
+        right = "\u1000\u103c\u1031\u1038 \u1014\u1031"
+        self.assertEqual(right, self.read(self.drawn(right)))
+
+    def test_text_that_cannot_be_trusted(self):
+        unicode = "\u1019\u103c\u1014\u103a\u1019\u102c\u1014\u102d\u102f\u1004\u103a\u1004\u1036\u104f \u1019\u103c\u102d\u102f\u1037\u1010\u1031\u102c\u103a"
+        zawgyi = "\u103b\u1019\u1014\u1039\u1019\u102c\u108f\u102d\u102f\u1004\u1039\u1004\u1036\u104f \u107f\u1019\u102d\u1033\u1095\u1031\u1010\u102c\u1039"
+        self.assertIsNone(writing_order.problem(unicode * 2))
+        self.assertEqual("zawgyi", writing_order.problem(zawgyi * 2))
+        self.assertEqual("letters", writing_order.problem("\u0643\u062a\u0629\u0627\u0628 " * 8))
+        self.assertIsNone(writing_order.problem("\u0643\u062a\u0627\u0628\u0629 " * 8))
+
+    def test_signs_that_are_only_read_twice_are_no_problem(self):
+        word = "\u1000\u103b\u1031\u1038\u1007\u1030\u1038"
+
+        class Page:
+            def get_text(self, kind="text", flags=0):
+                twice = "\u1000\u103b\u1031\u103b\u1031\u1038\u1007\u1030\u1038 " * 8
+                return twice if kind == "text" else {"blocks": blocks}
+
+        blocks = self.drawn((word + " ") * 8)
+        doc = unittest.mock.Mock(metadata={"producer": "Skia/PDF"})
+        with unittest.mock.patch.object(writing_order, "mend"):
+            self.assertEqual("letters", writing_order.problem(Page().get_text()))
+            self.assertIsNone(writing_order.problem_of(doc, [Page()]))
+
+    def test_pdf_to_docx_writes_right_to_left_pages(self):
+        html = """<div dir="rtl" style="font-size:14px"><p>\u062a\u0642\u0631\u064a\u0631 \u0634\u0647\u0631 Google Drive 2026</p>
+            <p>\u0641\u064a \u0639\u0627\u0645</p></div>"""
+        with tempfile.TemporaryDirectory() as folder, pymupdf.open() as doc:
+            source, target = os.path.join(folder, "a.pdf"), os.path.join(folder, "a.docx")
+            page = doc.new_page()
+            page.insert_htmlbox((50, 50, 545, 300), html)
+            for y in (400, 430, 460):
+                page.draw_line((60, y), (535, y))
+            for x in (60, 300, 535):
+                page.draw_line((x, 400), (x, 460))
+            for x, y, text in ((420, 405, "\u0645\u062f\u064a\u0646\u0629"), (150, 405, "\u0633\u0639\u0631"), (420, 435, "\u062f\u0628\u064a"), (150, 435, "120")):
+                page.insert_htmlbox((x, y, x + 100, y + 25), f'<p dir="rtl">{text}</p>')
+            doc.save(source)
+            pdf_to_docx.convert_pdf_to_docx(source, target)
+            document = docx.Document(target)
+        texts = [paragraph.text for paragraph in document.paragraphs]
+        self.assertTrue(any("\u0634\u0647\u0631 Google Drive 2026" in text for text in texts), texts)
+        self.assertTrue(any("\u0641\u064a \u0639\u0627\u0645" in text for text in texts), texts)
+        table = document.tables[0]
+        self.assertIsNotNone(table._tbl.tblPr.find(qn("w:bidiVisual")))
+        self.assertEqual(["\u0645\u062f\u064a\u0646\u0629", "\u0633\u0639\u0631"], [cell.text for cell in table.rows[0].cells])
+        for paragraph in document.element.body.iter(qn("w:p")):
+            if writing_order.RTL.search("".join(text.text or "" for text in paragraph.iter(qn("w:t")))):
+                self.assertIsNotNone(paragraph.pPr.find(qn("w:bidi")))
 
 
 if __name__ == "__main__":
